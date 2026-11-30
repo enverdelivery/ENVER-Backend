@@ -48,6 +48,15 @@ public sealed class SafeConsoleLoggerProvider(TextWriter output) : ILoggerProvid
         public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
         {
             if (!IsEnabled(logLevel)) return;
+            if (category == typeof(Enver.API.Security.AuthenticationAuthorizationResultHandler).FullName
+                && eventId.Id == Enver.API.Security.AuthenticationAuthorizationResultHandler.MediaIngressChallengeEvent)
+            {
+                if (state is IEnumerable<KeyValuePair<string, object?>> mediaFields
+                    && mediaFields.FirstOrDefault(pair => pair.Key == "TraceId").Value is string traceId
+                    && Enver.API.Http.RequestContextMiddleware.IsAllowedTraceId(traceId))
+                    output.WriteLine($"event=media_ingress_challenge route=POST:/api/v1/media/presign status=401 trace_id={traceId}");
+                return;
+            }
             var safeCategory = category switch
             {
                 "Microsoft.Hosting.Lifetime" => "hosting-lifecycle",

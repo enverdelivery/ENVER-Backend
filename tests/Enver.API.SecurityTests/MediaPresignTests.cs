@@ -1,16 +1,120 @@
 using System.Text;
 using System.Text.Json;
+using System.Security.Cryptography;
 using Enver.API.Controllers;
 using Enver.API.Features.Authentication.Application.Ports;
 using Enver.API.Features.Authentication.Core;
 using Enver.API.Features.Media;
 using Enver.API.Http;
+using Enver.API.Observability;
+using Enver.API.Security;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 
 namespace Enver.API.SecurityTests;
 
 public sealed partial class TokenValidationTests
 {
+    [Fact]
+    public void Media_event_sink_does_not_render_invalid_trace_or_arbitrary_fields()
+    {
+        const string safeTrace = "0123456789abcdef0123456789abcdef";
+        const string canary = "fixture-unsafe-value-do-not-log";
+        const string prefix = "event=media_ingress_challenge route=POST:/api/v1/media/presign status=401 trace_id=";
+        // Event ID is part of the sink's internal allowlist contract.
+        var eventId = new EventId(7416);
+        using var output = new StringWriter();
+        using var sink = new SafeConsoleLoggerProvider(output);
+        var logger = sink.CreateLogger(typeof(AuthenticationAuthorizationResultHandler).FullName!);
+        sink.CreateLogger("DifferentCategory").LogInformation(eventId, "{TraceId}", safeTrace);
+        logger.LogInformation(new EventId(7415), "{TraceId}", safeTrace);
+        foreach (var invalid in new[] { new string('0', 32), new string('A', 32), canary + "\n", "" })
+            logger.LogInformation(eventId, "{TraceId} {UnsafeField}", invalid, canary);
+        logger.LogInformation(eventId, "{DifferentField}", safeTrace);
+        logger.LogInformation(eventId, "{TraceId} {UnsafeField}", safeTrace, canary);
+        var text = output.ToString();
+        Assert.Equal(prefix + safeTrace, Assert.Single(text.Split('\n', StringSplitOptions.RemoveEmptyEntries)
+            .Select(line => line.TrimEnd('\r')), line => line.StartsWith(prefix, StringComparison.Ordinal)));
+        Assert.False(text.Contains(canary, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Media_ingress_challenge_correlates_the_response_without_logging_request_material()
+    {
+        const string route = "/api/v1/media/presign";
+        const string prefix = "event=media_ingress_challenge route=POST:/api/v1/media/presign status=401 trace_id=";
+        const string cookie = "session=fixture-cookie-do-not-log";
+        const string rejectedBearer = "fixture-bearer-do-not-log";
+        const string file = "fixture-upload-name-do-not-log.jpg";
+        const string viewer = "198.51.100.20:49152";
+        const string clientTrace = "0123456789abcdef0123456789abcdef";
+        var origin = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+        var user = User.Create("Fixture", "media@uttt.edu.mx", Harness.SensitiveSentinel, DateTime.UtcNow);
+        var fixture = new MediaFixture();
+        using var logs = new StringWriter();
+        using var host = new Harness(services =>
+        {
+            services.AddControllers().AddApplicationPart(typeof(MediaController).Assembly);
+            services.AddSingleton<IUserStore>(new AccountFixture(user));
+            services.AddSingleton<IMediaReservationStore>(fixture);
+            services.AddSingleton<IMediaUploadSigner>(fixture);
+            services.AddSingleton(Microsoft.Extensions.Options.Options.Create(new MediaOptions
+                { MaxReservationsPerWindow = 10, ReservationWindowMinutes = 10 }));
+            services.AddSingleton(TimeProvider.System);
+            services.AddScoped<MediaPresignService>();
+        }, origin, logs);
+
+        using var challenge = await Send();
+        await host.AssertProblemAsync(challenge, 401, "");
+        var trace = Assert.Single(challenge.Headers.GetValues(RequestContextMiddleware.CorrelationHeader));
+        Assert.Matches("^[a-f0-9]{32}$", trace);
+        Assert.NotEqual(new string('0', 32), trace);
+        Assert.Equal(prefix + trace, Assert.Single(Events()));
+        Assert.False(challenge.Headers.Contains("X-Instance-Id"));
+        Assert.Null(fixture.Last);
+        Assert.Equal(0, fixture.Signs);
+
+        using var otherRoute = await Send(path: "/_jwt", method: HttpMethod.Get);
+        await host.AssertProblemAsync(otherRoute, 401, "");
+        using var wrongMethod = await Send(method: HttpMethod.Get);
+        using var untrusted = await Send(trusted: false);
+        await host.AssertProblemAsync(untrusted, 503, "");
+        using var supplied = await Send(clientTraceId: clientTrace);
+        await host.AssertProblemAsync(supplied, 401, "");
+        using var rejected = await Send(token: rejectedBearer);
+        await host.AssertProblemAsync(rejected, 401, rejectedBearer);
+        Assert.Equal(prefix + trace, Assert.Single(Events()));
+        Assert.Null(fixture.Last);
+        Assert.Equal(0, fixture.Signs);
+
+        // Authenticated path is in TestServer with an in-memory signer; no AWS request or upload.
+        var jwt = host.Issuer.Issue(user.Id).AccessToken!;
+        using var success = await Send(token: jwt);
+        Assert.Equal(201, (int)success.StatusCode);
+        Assert.Equal(1, fixture.Signs);
+        Assert.NotNull(fixture.Last);
+        Assert.Equal(prefix + trace, Assert.Single(Events()));
+        var output = logs.ToString();
+        foreach (var prohibited in new[] { origin, viewer, cookie, jwt, rejectedBearer, file, clientTrace,
+                     "X-Enver-Origin-Verify", "uploadFields", "https://example.invalid", "staging/orders/" })
+            Assert.False(output.Contains(prohibited, StringComparison.Ordinal));
+
+        string[] Events() => logs.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries)
+            .Select(line => line.TrimEnd('\r')).Where(line => line.StartsWith("event=media_ingress_challenge", StringComparison.Ordinal)).ToArray();
+
+        Task<HttpResponseMessage> Send(string? token = null, string path = route, HttpMethod? method = null,
+            bool trusted = true, string? clientTraceId = null) => host.SendAsync(token, path, method ?? HttpMethod.Post,
+            new StringContent("{\"fileName\":\"" + file + "\",\"contentType\":\"image/jpeg\"}", Encoding.UTF8, "application/json"), request =>
+            {
+                request.Headers.Add("Cookie", cookie);
+                if (clientTraceId is not null) request.Headers.Add(RequestContextMiddleware.CorrelationHeader, clientTraceId);
+                if (!trusted) return;
+                request.Headers.Add("X-Enver-Origin-Verify", origin);
+                request.Headers.Add("CloudFront-Forwarded-Proto", "https");
+                request.Headers.Add("CloudFront-Viewer-Address", viewer);
+            });
+    }
+
     [Fact]
     public async Task Presign_authenticates_validates_and_denies_without_quota_or_signer()
     {
