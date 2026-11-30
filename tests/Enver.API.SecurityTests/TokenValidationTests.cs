@@ -3,9 +3,11 @@ using System.Net;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using Enver.API.Composition;
 using Enver.API.Configuration;
 using Enver.API.Features.Authentication.Application.Ports;
 using Enver.API.Http;
+using Enver.API.Observability;
 using Enver.API.Security;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Authorization;
@@ -141,13 +143,18 @@ public sealed partial class TokenValidationTests
         public JwtTokenIssuer Issuer { get; }
         public Store Store { get; } = new();
         public State State { get; } = new();
-        public Harness(Action<IServiceCollection>? configure = null)
+        public Harness(Action<IServiceCollection>? configure = null, string? fixtureOrigin = null, TextWriter? safeOutput = null)
         {
             var ring = new JwtKeyRing(new JwtOptions { Algorithm = "HS256", Issuer = "enver-api", Audience = "enver-mobile", LifetimeSeconds = 900,
                 ClockSkewSeconds = 30, ActiveKid = "A", Keys = [new() { Kid = "A", KeyBase64 = Convert.ToBase64String(key) }] },
                 new RateLimitingOptions { PseudonymizationKeyBase64 = hmac });
             var clock = new Clock(); Issuer = new(ring, clock); var validator = new JwtClaimsValidator(ring, clock);
-            application = new HostBuilder().ConfigureWebHost(web => web.UseTestServer().ConfigureLogging(b => b.SetMinimumLevel(LogLevel.Trace).AddProvider(logs)).ConfigureServices(services =>
+            application = new HostBuilder().ConfigureWebHost(web => web.UseTestServer().ConfigureLogging(b =>
+            {
+                b.SetMinimumLevel(LogLevel.Trace);
+                if (safeOutput is null) b.AddProvider(logs);
+                else b.ClearProviders().AddProvider(new SafeConsoleLoggerProvider(safeOutput));
+            }).ConfigureServices(services =>
             {
                 services.AddRouting(); ApiProblemDetails.AddSafeApiErrors(services);
                 services.AddAuthentication(AuthenticationPolicies.Scheme).AddJwtBearer();
@@ -157,10 +164,17 @@ public sealed partial class TokenValidationTests
                 services.AddSingleton<IAuthenticationSecurityState>(State); services.AddSingleton<ITokenRevocationStore>(Store);
                 services.AddSingleton<IAuthorizationHandler, RevocationAuthorizationHandler>();
                 services.AddSingleton<IAuthorizationMiddlewareResultHandler, AuthenticationAuthorizationResultHandler>();
+                if (fixtureOrigin is not null) services.Configure<AuthenticationTransportOptions>(o =>
+                {
+                    o.CloudFront.Enabled = true;
+                    o.CloudFront.OriginSecret = fixtureOrigin;
+                });
                 configure?.Invoke(services);
             }).Configure(app =>
             {
-                app.UseMiddleware<RequestContextMiddleware>(); app.UseRouting(); app.UseAuthentication(); app.UseAuthorization();
+                app.UseMiddleware<RequestContextMiddleware>();
+                if (fixtureOrigin is not null) app.UseAuthenticationTransport();
+                app.UseRouting(); app.UseAuthentication(); app.UseAuthorization();
                 app.UseEndpoints(e =>
                 {
                     e.MapGet("/_jwt", () => "ok").RequireAuthorization();
@@ -179,11 +193,13 @@ public sealed partial class TokenValidationTests
             var compact = Base64UrlEncoder.Encode(Encoding.UTF8.GetBytes(header)) + "." + Base64UrlEncoder.Encode(payload);
             return compact + "." + Base64UrlEncoder.Encode(HMACSHA256.HashData(key, Encoding.ASCII.GetBytes(compact)));
         }
-        public Task<HttpResponseMessage> SendAsync(string? token, string path = "/_jwt", HttpMethod? method = null, HttpContent? content = null)
+        public async Task<HttpResponseMessage> SendAsync(string? token, string path = "/_jwt", HttpMethod? method = null,
+            HttpContent? content = null, Action<HttpRequestMessage>? configure = null)
         {
-            var request = new HttpRequestMessage(method ?? HttpMethod.Get, path) { Content = content };
+            using var request = new HttpRequestMessage(method ?? HttpMethod.Get, path) { Content = content };
             if (token is not null) request.Headers.TryAddWithoutValidation("Authorization", "Bearer " + token);
-            return client.SendAsync(request);
+            configure?.Invoke(request);
+            return await client.SendAsync(request);
         }
         public async Task AssertProblemAsync(HttpResponseMessage response, int expected, string token)
         {
