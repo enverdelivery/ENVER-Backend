@@ -1,5 +1,9 @@
 # Memoria de ENVER Backend
 
+## PR #26 — diagnóstico de Docker Build en CI
+
+La captura queda limitada al `docker buildx build` OCI del CI: código de salida, ubicación del Dockerfile si se identifica y extractos acotados y saneados en el mecanismo de diagnósticos existente. No cambia el Dockerfile ni los pins de glibc. El fallo local de conectividad a los mirrors APT no acredita por sí solo la causa del fallo original de GitHub.
+
 ## Revisión consolidada local — proyección de Media
 
 Se reprodujo un `503` en el replay de un pedido confirmado cuando faltaba únicamente la firma GET. Se corrigió la proyección de Orders: si el firmante no entrega una URL HTTPS válida, `imageUrl` queda en `null` sin ocultar el pedido confirmado ni cambiar la visibilidad. No cambian la verificación previa al alta, los errores de asociación, el presupuesto de solicitud ni el BSON. Se añadió cobertura HTTP de replay, feed, detalle y `accept` con firma no disponible.

@@ -68,6 +68,47 @@ test('dotnet test command diagnostic excludes arbitrary application logs; TRX ca
   const secret = canary(), d = commandDiagnostic('dotnet', ['test', 'Example.csproj'], {status: 1, stdout: `application error: ${secret}\nExample.cs(1): error CS0001: fixture`, stderr: 'arbitrary application stderr'}, {});
   noLeaks(d, [secret]); assert.equal(d.stderr, ''); assert.match(d.stdout, /CS0001/);
 });
+const dockerBuildArgs = ['buildx', 'build', '--platform', 'linux/amd64', '--provenance=false', '--sbom=false', '--file', 'Enver.API/Dockerfile',
+  '--tag', 'sha-' + 'a'.repeat(40), '--output', 'type=oci,dest=/tmp/enver-evidence/image/image.tar', '.'];
+test('CI Docker failure captures filtered evidence, the failing step and exit code', () => {
+  const d = commandDiagnostic('docker', dockerBuildArgs, {status: 1,
+    stdout: '#5 0.45 /src/API.csproj : error NU1301: failed to restore\n#5 0.50 error MSB1001: unknown switch\n#4 DONE\nApplication noise',
+    stderr: '#8 [base 2/3] RUN apt-get update; arbitrary-command\n#8 31.09   Could not connect to archive.ubuntu.com:80\n' +
+      '#8 31.16 W: Some index files failed to download\n#8 31.22 E: Version not found\n' +
+      '#8 ERROR: process "/bin/sh -c arbitrary-command" failed: exit code: 100\nDockerfile:6\n6 | >>> RUN arbitrary-command\n' +
+      'ERROR: failed to solve: process "/bin/sh -c arbitrary-command" failed: exit code: 100'}, {});
+  assert.equal(d.tool, 'docker'); assert.equal(d.operation, 'build'); assert.equal(d.exitCode, 1);
+  assert.equal(d.dockerfileLine, 6); assert.equal(d.failedStep, '[base 2/3] RUN');
+  for (const pattern of [/Could not connect/, /W: Some index/, /E: Version not found/, /failed to solve/, /exit code: 100/]) assert.match(d.stderr, pattern);
+  assert.match(d.stdout, /NU1301/); assert.match(d.stdout, /MSB1001/);
+  noLeaks(d, ['arbitrary-command', 'Application noise', '#4 DONE', '/tmp/enver-evidence']);
+});
+test('CI Docker diagnostics redact secrets before bounding both streams and persisting the result', () => {
+  // Deliberately short values exercise redaction independently of the opaque-value heuristic.
+  const secrets = ['canary-env', 'canary-auth', 'canary-aws-secret', 'canary-query', 'canary-db', 'canary-buildarg', 'canary-signature', 'canary-private'];
+  const awsKey = 'AK' + 'IA' + 'Z'.repeat(16);
+  const sensitive = ['ERROR: canary-env Authorization: Basic canary-auth', 'ERROR: AWS_SECRET_ACCESS_KEY=canary-aws-secret',
+    `ERROR: AWS access key ${awsKey}`, 'ERROR: https://bucket.example.invalid/photo?X-Amz-Signature=canary-query',
+    'ERROR: mongodb://user:canary-db@db.example.invalid/data', 'ERROR: --build-arg KEY=canary-buildarg',
+    'ERROR: signature=canary-signature', 'ERROR: -----BEGIN PRIVATE KEY-----\nERROR: canary-private\n-----END PRIVATE KEY-----'];
+  const d = commandDiagnostic('docker', dockerBuildArgs, {status: 1, stdout: sensitive.join('\n'), stderr: sensitive.join('\n')},
+    {CI_TOKEN: secrets[0]});
+  assert.match(d.stderr, /REDACTED/);
+  noLeaks(recordDiagnostic('command', d), [...secrets, awsKey]);
+  const many = Array.from({length: 80}, (_, i) => `W: fixture ${i}`).join('\n');
+  const long = Array.from({length: 80}, (_, i) => `E: ${i} ${'é🐱"\\'.repeat(350)}`).join('\n');
+  const bounded = commandDiagnostic('docker', dockerBuildArgs, {status: 1, stdout: many, stderr: long}, {});
+  assert.equal(bounded.stdout.split('\n').length, 24);
+  assert.match(bounded.stdout, /fixture 79$/); assert.match(bounded.stderr, /E: 79 /);
+  assert.ok(bounded.stderr.split('\n').length <= 24);
+  assert.ok(Buffer.byteLength(JSON.stringify(bounded)) <= 8192);
+});
+test('Docker success and other Docker invocations do not produce a diagnostic', () => {
+  assert.equal(commandDiagnostic('docker', dockerBuildArgs, {status: 0, stderr: 'ERROR-like noise'}, {}), null);
+  for (const args of [['run'], ['buildx', 'build'], [...dockerBuildArgs, '--push'], dockerBuildArgs.with(7, 'Other/Dockerfile'),
+    dockerBuildArgs.with(11, 'type=registry,dest=other'), dockerBuildArgs.with(11, dockerBuildArgs[11] + ',push=true')])
+    assert.equal(commandDiagnostic('docker', args, {status: 1, stderr: 'ERROR: unapproved invocation'}, {}), null);
+});
 const trx = (message, stack, extra = '') => `<TestRun><Results><UnitTestResult testId="1" testName="Synthetic.Test(secret: untrusted)" outcome="Failed"><Output><ErrorInfo><Message>${message}</Message><StackTrace>${stack}</StackTrace></ErrorInfo><StdOut>${extra}</StdOut></Output></UnitTestResult></Results><TestDefinitions><UnitTest id="1"><TestMethod className="Enver.Synthetic.Tests" name="Fails" /></UnitTest></TestDefinitions><ResultSummary><Counters total="2" passed="1" failed="1" notExecuted="0" /></ResultSummary></TestRun>`;
 test('TRX extracts fully qualified failure, message, stack, source and counts, not application StdOut', () => {
   const secret = canary(), xml = trx('Assert.Equal() Failure\nExpected: &quot;A&quot;\nActual: &quot;B&quot;', 'at Enver.Synthetic.Tests.Fails() in /repo/tests/Synthetic.cs:line 42', secret);
