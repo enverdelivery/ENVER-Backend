@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using Enver.API.Features.Authentication.Application.Ports;
 using Enver.API.Features.Authentication.Core;
+using Enver.API.Features.Media;
 using Enver.API.Features.Orders.Contracts;
 using Enver.API.Features.Orders.Core;
 using Enver.API.Features.Users.Application;
@@ -9,10 +10,10 @@ using Enver.API.Http;
 
 namespace Enver.API.Features.Orders.Application;
 
-public enum OrderOutcome { Ok, Created, Forbidden, NotFound, StateConflict, IdempotencyConflict, Unavailable }
+public enum OrderOutcome { Ok, Created, Forbidden, NotFound, StateConflict, IdempotencyConflict, Unavailable, MediaNotUsable }
 public sealed record OrderResult(OrderOutcome Outcome, Order? Order = null);
 
-public sealed class OrderService(IUserStore accounts, IUserProfileStore profiles, IOrderStore orders, TimeProvider clock)
+public sealed class OrderService(IUserStore accounts, IUserProfileStore profiles, IOrderStore orders, TimeProvider clock, OrderMediaService media)
 {
     public async ValueTask<(OrderOutcome Outcome, User? Account)> AuthenticateAccountAsync(Guid id, RequestBudget budget)
     {
@@ -39,9 +40,6 @@ public sealed class OrderService(IUserStore accounts, IUserProfileStore profiles
 
     public async Task<OrderResult> CreateAsync(User account, Guid key, OrderDraft draft, RequestBudget budget)
     {
-        // V1 sin 008: no se acepta ningún medio que no se pueda verificar.
-        if (draft.MediaId is not null) return new(OrderOutcome.Unavailable);
-
         // Solo campos de negocio normalizados; no incluir identidad, snapshot, fecha ni entrada de búsqueda UI.
         var canonical = JsonSerializer.SerializeToUtf8Bytes(new
         {
@@ -64,6 +62,23 @@ public sealed class OrderService(IUserStore accounts, IUserProfileStore profiles
             _ => null
         };
         if (name is null || budget.Cause != BudgetCancellationCause.None) return new(OrderOutcome.Unavailable);
+
+        if (draft.MediaId is { } mediaId)
+        {
+            var attachment = await media.PrepareAsync(account.Id, mediaId, key, fingerprint, budget);
+            if (attachment != MediaAttachment.Ready)
+            {
+                // A concurrent create might have committed (including a body/key conflict).
+                var winner = await orders.FindCreationAsync(account.Id, key, budget);
+                if (winner.Status != OrderStoreStatus.Missing) return Replay(winner);
+                return new(attachment switch
+                {
+                    MediaAttachment.NotFound => OrderOutcome.NotFound,
+                    MediaAttachment.NotUsable => OrderOutcome.MediaNotUsable,
+                    _ => OrderOutcome.Unavailable
+                });
+            }
+        }
 
         var now = DateTimeOffset.FromUnixTimeMilliseconds(clock.GetUtcNow().ToUnixTimeMilliseconds()).UtcDateTime;
         var order = new Order(Guid.NewGuid(), account.Id, null, name, draft, Order.V1Currency, OrderStatus.Published, now, now, null);

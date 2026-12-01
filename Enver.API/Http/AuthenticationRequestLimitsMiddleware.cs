@@ -94,7 +94,9 @@ public sealed class AuthenticationRequestLimitsMiddleware
             var invalid = new HashSet<ApiErrorField>();
             foreach (var property in document.RootElement.EnumerateObject())
             {
-                if (!required.Contains(property.Name, StringComparer.Ordinal)) { invalid.Add(ApiErrorField.Body); continue; }
+                if (!required.Contains(property.Name, StringComparer.Ordinal) &&
+                    !(operation == AuthenticationOperation.Register && property.Name == "phone"))
+                { invalid.Add(ApiErrorField.Body); continue; }
                 seen.Add(property.Name);
                 if (property.Value.ValueKind != JsonValueKind.String || !ValidUtf16(property.Value.GetString()!)) invalid.Add(ToField(property.Name));
             }
@@ -104,7 +106,8 @@ public sealed class AuthenticationRequestLimitsMiddleware
         catch (Exception ex) when (ex is JsonException or DecoderFallbackException or InvalidOperationException) { return Error(400, false, ApiErrorField.Body); }
     }
 
-    private static ApiErrorField ToField(string name) => name switch { "fullName" => ApiErrorField.FullName, "email" => ApiErrorField.Email, "password" => ApiErrorField.Password, _ => ApiErrorField.Body };
+    private static ApiErrorField ToField(string name) => name switch
+    { "fullName" => ApiErrorField.FullName, "email" => ApiErrorField.Email, "password" => ApiErrorField.Password, "phone" => ApiErrorField.Phone, _ => ApiErrorField.Body };
     private static bool ValidUtf16(string value)
     {
         for (var i = 0; i < value.Length; i++) if (char.IsSurrogate(value[i]) && (!char.IsHighSurrogate(value[i]) || ++i >= value.Length || !char.IsLowSurrogate(value[i]))) return false;

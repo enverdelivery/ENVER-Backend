@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
+using Enver.API.Features.Media;
 using Enver.API.Features.Orders.Application;
 using Enver.API.Features.Orders.Contracts;
 using Enver.API.Features.Orders.Core;
@@ -15,7 +16,7 @@ namespace Enver.API.Controllers;
 [ApiController]
 [Authorize(Policy = AuthenticationPolicies.Normal)]
 [Route("api/v1/orders")]
-public sealed class OrdersController(OrderService orders, OrderCursor cursors, OrderDeliveryService delivery) : ControllerBase
+public sealed class OrdersController(OrderService orders, OrderCursor cursors, OrderDeliveryService delivery, OrderMediaService media) : ControllerBase
 {
     private const int MaxBodyBytes = 24 * 1024;
     private static readonly UTF8Encoding Utf8 = new(false, true);
@@ -77,13 +78,14 @@ public sealed class OrdersController(OrderService orders, OrderCursor cursors, O
             }
 
             if (result.Order is not { } order) { await WriteErrorAsync(result.Outcome, operation); return; }
+            var urls = await media.SignVisibleAsync([order], viewer, budget);
             budget.ThrowIfCancellationRequested();
             if (result.Outcome == OrderOutcome.Created)
             {
                 Response.StatusCode = StatusCodes.Status201Created;
                 Response.Headers.Location = $"{Request.PathBase}/api/v1/orders/{order.Id:D}";
             }
-            await Response.WriteAsJsonAsync(OrderDetail.From(order, viewer), budget.Token);
+            await Response.WriteAsJsonAsync(OrderDetail.From(order, viewer, order.Draft.MediaId is { } mediaId ? urls.GetValueOrDefault(mediaId) : null), budget.Token);
         }
         catch (OperationCanceledException) when (budget.Cause != BudgetCancellationCause.None)
         { await ApiProblemDetails.TryWriteAsync(HttpContext, 503); }
@@ -107,9 +109,13 @@ public sealed class OrdersController(OrderService orders, OrderCursor cursors, O
         var result = await orders.ListAsync(listing, viewer, after, limit + 1, budget);
         if (result is not { Status: OrderStoreStatus.Confirmed, Value: { } data }) { await WriteErrorAsync(OrderOutcome.Unavailable); return; }
         var next = data.Count > limit ? cursors.Encode(listing, viewer, new(data[limit - 1].CreatedAt, data[limit - 1].Id)) : null;
+        var page = data.Take(limit).ToArray();
+        var urls = await media.SignVisibleAsync(page, viewer, budget);
+        budget.ThrowIfCancellationRequested();
+        string? ImageUrl(Order order) => order.IsVisibleTo(viewer) && order.Draft.MediaId is { } id ? urls.GetValueOrDefault(id) : null;
         if (listing == OrderListing.Feed)
-            await Response.WriteAsJsonAsync(new OrderPage<OrderFeedItem>(data.Take(limit).Select(OrderFeedItem.From).ToArray(), next), budget.Token);
-        else await Response.WriteAsJsonAsync(new OrderPage<OrderSummary>(data.Take(limit).Select(OrderSummary.From).ToArray(), next), budget.Token);
+            await Response.WriteAsJsonAsync(new OrderPage<OrderFeedItem>(page.Select(o => OrderFeedItem.From(o, ImageUrl(o))).ToArray(), next), budget.Token);
+        else await Response.WriteAsJsonAsync(new OrderPage<OrderSummary>(page.Select(o => OrderSummary.From(o, ImageUrl(o))).ToArray(), next), budget.Token);
     }
 
     private async ValueTask<bool> HasBodyAsync(CancellationToken token) =>
@@ -157,6 +163,7 @@ public sealed class OrdersController(OrderService orders, OrderCursor cursors, O
             OrderOutcome.StateConflict => (409, "Conflict", "order_state_conflict", operation == Operation.Cancel
                 ? "El estado actual no permite cancelar el pedido." : "El estado actual no permite esta transición."),
             OrderOutcome.IdempotencyConflict => (409, "Conflict", "idempotency_conflict", "La clave ya se usó con otros datos."),
+            OrderOutcome.MediaNotUsable => (409, "Conflict", "media_not_usable", "La imagen no está disponible para este pedido."),
             _ => throw new ArgumentOutOfRangeException(nameof(outcome))
         };
         if (Response.HasStarted || HttpContext.RequestAborted.IsCancellationRequested) return;

@@ -92,13 +92,14 @@ public sealed class AuthenticationController(AuthenticationService authenticatio
                 var options = new JsonSerializerOptions();
                 AuthenticationRequestLimitsMiddleware.ConfigureSerializer(options);
                 var request = root.Deserialize<RegisterRequest>(options)!;
-                input = new(request.FullName, request.Email, request.Password);
+                input = new(request.FullName, request.Email, request.Password, phone: request.Phone);
             }
             else
             {
                 // Sin coerción: campos secundarios inválidos no evitan el cargo con email válido.
                 string? Text(string field) => root.TryGetProperty(field, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
-                input = new(Text("fullName"), Text("email"), Text("password"));
+                input = new(Text("fullName"), Text("email"), Text("password"), phone: Text("phone"),
+                    invalidPhoneType: boundary.InvalidFields.Contains(ApiErrorField.Phone));
             }
         }
         var result = await authentication.RegisterAsync(input, origins.Resolve(HttpContext).Origin, budget);

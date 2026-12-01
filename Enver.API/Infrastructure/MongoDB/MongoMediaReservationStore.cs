@@ -6,7 +6,7 @@ using MongoDB.Driver;
 
 namespace Enver.API.Infrastructure.MongoDB;
 
-public sealed class MongoMediaReservationStore(IMongoDatabase database, MongoDbOptions options) : IMediaReservationStore
+public sealed class MongoMediaReservationStore(IMongoDatabase database, MongoDbOptions options) : IMediaReservationStore, IOrderMediaReservations
 {
     public const string Reservations = "mediaReservations", Quotas = "mediaReservationQuotas";
     private readonly IMongoCollection<BsonDocument> reservations = database.GetCollection<BsonDocument>(Reservations);
@@ -68,6 +68,25 @@ public sealed class MongoMediaReservationStore(IMongoDatabase database, MongoDbO
             return true;
         }
         catch (Exception ex) when (ex is MongoException or TimeoutException or OperationCanceledException) { return false; }
+    }
+
+    public async Task<(MediaLookup Status, MediaReservation? Reservation)> FindOwnedAsync(Guid mediaId, Guid owner, RequestBudget budget)
+    {
+        using var operation = budget.BeginDependency(options.OperationTimeoutMilliseconds);
+        try
+        {
+            operation.ThrowIfCancellationRequested();
+            var row = await reservations.Find(new BsonDocument { { "_id", Uuid(mediaId) }, { "ownerId", Uuid(owner) } })
+                .FirstOrDefaultAsync(operation.Token).WaitAsync(operation.Token);
+            operation.ThrowIfCancellationRequested();
+            if (row is null) return (MediaLookup.Missing, null);
+            return (MediaLookup.Found, new(mediaId, owner, row["objectKey"].AsString, row["contentType"].AsString,
+                row["status"].AsString == "pending" ? MediaStatus.Pending : MediaStatus.Rejected,
+                row["createdAt"].AsBsonDateTime.ToUniversalTime(), row["uploadExpiresAt"].AsBsonDateTime.ToUniversalTime()));
+        }
+        catch (Exception ex) when (ex is MongoException or TimeoutException or OperationCanceledException or
+            FormatException or InvalidCastException or KeyNotFoundException or ArgumentOutOfRangeException)
+        { return (MediaLookup.Unavailable, null); }
     }
 
     private static BsonBinaryData Uuid(Guid id) => new(id, GuidRepresentation.Standard);

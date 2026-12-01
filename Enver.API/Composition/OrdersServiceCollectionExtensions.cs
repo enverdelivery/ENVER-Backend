@@ -14,8 +14,7 @@ internal static class OrdersServiceCollectionExtensions
             sp.GetRequiredService<IOptions<MongoDbOptions>>().Value));
         // La raíz runtime ya es común a las réplicas; el cursor usa su propia derivación, no claves JWT.
         services.AddSingleton(sp => new OrderCursor(sp.GetRequiredService<IOptions<RateLimitingOptions>>().Value.PseudonymizationKeyBase64));
-        services.AddScoped(sp => new OrderService(sp.GetRequiredService<Features.Authentication.Application.Ports.IUserStore>(),
-            sp.GetRequiredService<Features.Users.Application.IUserProfileStore>(), sp.GetRequiredService<IOrderStore>(), TimeProvider.System));
+        services.AddScoped<OrderService>();
         services.AddScoped(sp => new OrderDeliveryService(sp.GetRequiredService<IOrderStore>(),
             sp.GetRequiredService<Features.Users.Application.IRescuerEligibility>(), TimeProvider.System));
     }

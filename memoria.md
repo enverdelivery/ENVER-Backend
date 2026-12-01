@@ -1,5 +1,15 @@
 # Memoria de ENVER Backend
 
+## Revisión consolidada local — proyección de Media
+
+Se reprodujo un `503` en el replay de un pedido confirmado cuando faltaba únicamente la firma GET. Se corrigió la proyección de Orders: si el firmante no entrega una URL HTTPS válida, `imageUrl` queda en `null` sin ocultar el pedido confirmado ni cambiar la visibilidad. No cambian la verificación previa al alta, los errores de asociación, el presupuesto de solicitud ni el BSON. Se añadió cobertura HTTP de replay, feed, detalle y `accept` con firma no disponible.
+
+## Registro con teléfono opcional — incremento local
+
+`POST /api/v1/auth/register` admite omitir `phone`; si se envía debe ser un string que pase `ProfileInput.IsValidPhone` (no `null`). Sin teléfono no se escribe `userProfiles`. Con teléfono, el alta confirma primero `users` y luego inicializa `userProfiles.phone` bajo el mismo UUID, sin sobrescribir un perfil preexistente ni duplicar datos en Auth. No cambia la respuesta `201` ni los contratos de Perfil o Enrollment 010.
+
+Si no hay confirmación de la inicialización, se verifica una vez por lectura, dentro del presupuesto de la solicitud. Si no se confirma el número pedido, se responde `503`; la cuenta puede existir. No se borra la cuenta ni se reintenta la escritura desde Register. Ante un `409` al repetir, el usuario puede iniciar sesión, comprobar el teléfono con `GET /api/v1/users/me` y corregirlo con `PATCH /api/v1/users/me`. `PATCH` mantiene `phone: null` como operación para borrar el número.
+
 ## Incremento 010 — Rescuer Enrollment & Eligibility
 
 `feature/rescuer-eligibility-010`, base `588c2565673e0bbd77dba25621cd41ce9ce35df3`. **REVIEW SPEC 010 PLAN AND TASKS: CONDITIONAL PASS**, solo para el trabajo local autorizado. La incorporación automática mediante `POST /api/v1/users/me/rescuer-enrollment` reutiliza Auth y Perfil, persiste concesión y evento en Mongo y no cambia el modo. El registro predeterminado conserva `DisabledRescuerEligibility` y la ruta no escribe sin composición de prueba explícita. El [catálogo 010](specs/010-rescuer-eligibility/task.md) registra evidencia y pendientes.
@@ -9,6 +19,8 @@ Validación inicial dirigida: Release con SDK `10.0.403`, 0 errores/avisos, UT 3
 Remediación y continuación local: precedencia de cuerpo vacío de enrollment, prueba de pérdida del ACK real del commit (reconciliación `200` o `503` sin evidencia, una concesión/un evento en ambos casos) y orden determinista de revocación (primera solicitud `403`, revisión 2, consentimiento intacto, dos eventos). Release 0 errores/avisos, UT 38/38, seguridad 42/42, Mongo 010 6/6 acumulado y regresión de Perfil/Orders/Delivery 6/6. Catálogo revalidado: 8 PASS local, 1 BLOCKED y 1 PARTIAL. No se reprodujeron los cuatro fallos históricos; causa no determinada.
 
 No hay cuota operativa, reglas reales publicadas ni canal de revocación/rehabilitación. La semántica local de `accept` en curso no constituye ratificación. Se conserva **CRITICAL BSON 006/007 y rollback**: sin activación de elegibilidad, Delivery operativo, publicación ni despliegue. Histórico de initialize: 1.
+
+Continuación académica local en `impl/academic-enrollment-010` (base `5711800`): se conectó el servicio existente bajo `RescuerEnrollment:Enabled` (apagado por defecto). Se acordaron `academic-v1`/`academic-policy-v1` y 10 intentos por cuenta en 10 minutos para DEV académico, con cuota Redis separada de Auth y preparación Mongo al arrancar cada host habilitado. Release con SDK `10.0.403` sin errores ni advertencias; última tanda: UT 38/38, seguridad 2/2 e integración 13/13. La primera tanda de integración no pasó; incluyó problemas de configuración del host de prueba y timeouts Mongo. La última verificó el flujo hasta Rating en dos hosts de prueba con Mongo y Redis locales, no en DEV. Siguen pendientes la ACL de Valkey, la evidencia de Mongo y configuración en ambos hosts DEV y los gates de activación/despliegue, incluido BSON/rollback. No se publicó ni se cambió infraestructura.
 
 ## Incremento 009 — Calificación V1
 
@@ -25,6 +37,8 @@ Seis rutas y 10/10 tareas verificadas localmente: Release sin errores ni avisos,
 **REVIEW SPEC 007 IMPLEMENTATION: CONDITIONAL PASS**, solo para integración y revisión de código. CRITICAL: el lector BSON estricto de 006 rechaza `delivery`; pendientes compatibilidad entre versiones y mínimo de rollback. HIGH: `DisabledRescuerEligibility` sigue siendo el proveedor por defecto; no hay autorización operativa para habilitar `accept`. MEDIUM: fallo histórico de Orders no reproducido en tres tandas de 4/4 casos; causa no determinada. LOW: precedencia HTTP entre visibilidad y participación pendiente de aclaración. Sin correcciones de estos hallazgos. **No aprobado para despliegue. Siguiente gate: AUTHORIZE SPEC 007 COMMIT AND PR**, sin autorizar merge, AWS, Terraform, SSM, CI/CD, deploy ni initialize; histórico 1.
 
 ## Incremento 008 — Presign local
+
+Continuación local Media → Orders autorizada: se valida la reserva por propietario, ventana y key de servidor; el SDK contrasta metadatos y promueve condicionalmente hacia `orders/{mediaId}`. El objeto privado conserva un marcador del intento para reconciliar el mismo request; la asociación definitiva se confirma con el `mediaId` y los índices únicos existentes de Orders. El staging sigue sujeto a su lifecycle. Las lecturas firman GET a corto plazo sólo después de comprobar visibilidad; no persisten URLs. No se cambió 010 ni infraestructura. Quedan pendientes la integración con Mongo en el entorno autorizado, IAM y verificación real de S3. Si se promueve un objeto pero la creación se abandona, un huérfano privado puede quedar fuera del lifecycle de staging; no se borra automáticamente.
 
 Publicación autorizada por separado: un commit de Presign V1 en `feature/media-008`, push de esa rama y PR hacia `develop`, con observación del CI. No autoriza merge, infraestructura, asociación con Orders, despliegue ni initialize.
 

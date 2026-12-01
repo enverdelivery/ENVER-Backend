@@ -12,6 +12,7 @@ public sealed class MediaOptions
     public string? BucketName { get; set; }
     public string? Region { get; set; }
     public string? UploadSigningInstanceRole { get; set; }
+    public string? ExpectedBucketOwner { get; set; }
     public bool HasQuota => MaxReservationsPerWindow is > 0 && ReservationWindowMinutes is >= 1 and <= 1440;
 }
 

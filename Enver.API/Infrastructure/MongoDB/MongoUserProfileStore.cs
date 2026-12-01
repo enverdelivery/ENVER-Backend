@@ -1,4 +1,5 @@
 using Enver.API.Configuration;
+using Enver.API.Features.Authentication.Application.Ports;
 using Enver.API.Features.Users.Application;
 using Enver.API.Features.Users.Core;
 using Enver.API.Http;
@@ -6,7 +7,7 @@ using MongoDB.Driver;
 
 namespace Enver.API.Infrastructure.MongoDB;
 
-public sealed class MongoUserProfileStore(IMongoDatabase database, MongoDbOptions options) : IUserProfileStore
+public sealed class MongoUserProfileStore(IMongoDatabase database, MongoDbOptions options) : IUserProfileStore, IRegistrationPhoneStore
 {
     // Mongo supplies the unique _id index. No startup creation or additional index is needed.
     public const string CollectionName = "userProfiles";
@@ -23,6 +24,28 @@ public sealed class MongoUserProfileStore(IMongoDatabase database, MongoDbOption
             return value is null ? new(ProfileStoreStatus.Missing) : new(ProfileStoreStatus.Confirmed, value.ToProfile());
         }
         catch { return new(ProfileStoreStatus.Unavailable); }
+    }
+
+    public async Task<bool> InitializePhoneAsync(Guid accountId, string phone, RequestBudget budget)
+    {
+        using (var operation = budget.BeginDependency(options.OperationTimeoutMilliseconds))
+        {
+            try
+            {
+                operation.ThrowIfCancellationRequested();
+                var result = await profiles.UpdateOneAsync(x => x.Id == accountId,
+                    Builders<UserProfileDocument>.Update.SetOnInsert(x => x.Phone, phone),
+                    new UpdateOptions { IsUpsert = true }, operation.Token).WaitAsync(operation.Token);
+                operation.ThrowIfCancellationRequested();
+                if (result.IsAcknowledged && result.UpsertedId is not null) return true;
+            }
+            catch { /* An unknown ACK does not justify a second write. */ }
+        }
+
+        if (budget.Cause != BudgetCancellationCause.None) return false;
+        var observed = await ReadAsync(accountId, budget);
+        return observed is { Status: ProfileStoreStatus.Confirmed, Profile: { } profile } && profile.Phone == phone &&
+            budget.Cause == BudgetCancellationCause.None;
     }
 
     public async Task<ProfileStoreResult> UpdateAsync(Guid id, ProfileChange change, RequestBudget budget)

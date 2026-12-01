@@ -19,7 +19,7 @@ return await SafeStartup.Run(async startup =>
     builder.Services.AddAuthenticationFoundation(builder.Configuration, builder.Environment);
     builder.Services.AddAuthenticationDependencies(builder.Configuration);
     builder.Services.AddAuthenticationPipeline();
-    builder.Services.AddUsers();
+    builder.Services.AddUsers(builder.Configuration);
     builder.Services.AddOrders();
     builder.Services.AddRatings();
     builder.Services.AddMedia(builder.Configuration);
