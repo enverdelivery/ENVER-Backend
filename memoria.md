@@ -1,5 +1,11 @@
 # Memoria de ENVER Backend
 
+## Materializador local para `5418a3c` — precalificación 010/Media
+
+Se restituye el contrato Media de cinco claves acreditado por el paquete `696ed03d` y se añade `ExpectedBucketOwner` como string no secreto fijado por paquete. El runtime materializado también proyecta las cinco claves académicas de 010 con `Enabled=false`. La variante `true` se ejercita sólo con fixtures locales mediante el mismo mapper; no hay switch de activación en producción. La validación no arranca la API ni sus dependencias. No cambian resolución/pins de secretos, escritura atómica, unidad, montaje ni selección de paquete.
+
+El contrato local de evidencia `runtime-010-media-v2` distingue el JSON anterior del nuevo, no revela sus valores y rechaza evidencia anterior para el nuevo digest. Los documentos SSM fijados y el gate operativo anterior no se modifican. La release propuesta requiere aprobación externa de ventana/rollback, pins y recibos cualificados. Mongo 010 permanece `UNKNOWN`; ningún despliegue, instalación, activación ni cambio DEV forma parte de esta entrega.
+
 ## PR #26 — diagnóstico de Docker Build en CI
 
 La captura queda limitada al `docker buildx build` OCI del CI: código de salida, ubicación del Dockerfile si se identifica y extractos acotados y saneados en el mecanismo de diagnósticos existente. No cambia el Dockerfile ni los pins de glibc. El fallo local de conectividad a los mirrors APT no acredita por sí solo la causa del fallo original de GitHub.

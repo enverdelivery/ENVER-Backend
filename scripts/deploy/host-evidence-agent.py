@@ -25,6 +25,10 @@ CONFIG = {NEW: 'sha256:254a782e6c7a5c6cad6da43b2dd4be9dc788a1f51fae49cfec255508c
 TREE = '541fc5237a287c562ef4ac9be3acde4dfdd54ba1c5b7f21726cc8bfa200cc579'
 RUNTIME_HASH = 'fabb7f3513639c16631f0bea6b97b6950dcdd3fa63f92d2c296e479e58c949e3'
 MEDIA = dict(BucketName='enver-dev-media-926925605666', Region='us-east-1', UploadSigningInstanceRole='enver-dev-api-runtime', MaxReservationsPerWindow=10, ReservationWindowMinutes=10)
+OWNER = '926925605666'
+ENROLLMENT = dict(Enabled=False, RulesVersion='academic-v1', PolicyVersion='academic-policy-v1', MaxAttempts=10, WindowMinutes=10)
+LEGACY_RUNTIME = 'media-v1'
+PREQUAL_RUNTIME = 'runtime-010-media-v2'
 TRACE = r'(?!0{32}$)[0-9a-f]{32}'
 HEX = r'[0-9a-f]{32}'
 EVENT = 'event=media_ingress_challenge route=POST:/api/v1/media/presign status=401 trace_id='
@@ -171,16 +175,28 @@ def materializer(unit, host):
     return root
 
 
-def media_settings(data):
-    settings = decode(data)['Media']
+def runtime_contract(data, expected):
+    config = decode(data)
+    settings = config['Media']
+    need(type(settings) is dict, 'MEDIA_SETTINGS')
     flags=[type(settings.get(k)) is type(v) and settings[k]==v for k,v in MEDIA.items()]
-    need(set(settings)==set(MEDIA) and all(flags), 'MEDIA_SETTINGS')
-    return flags
+    need(all(flags), 'MEDIA_SETTINGS')
+    if expected == LEGACY_RUNTIME:
+        need(set(settings)==set(MEDIA) and 'RescuerEnrollment' not in config, 'LEGACY_RUNTIME_CONTRACT')
+        return dict(runtimeContract=LEGACY_RUNTIME, **dict(zip(MEDIA_KEYS, flags)))
+    need(expected == PREQUAL_RUNTIME and set(settings)==set(MEDIA)|{'ExpectedBucketOwner'} and
+         type(settings['ExpectedBucketOwner']) is str and settings['ExpectedBucketOwner']==OWNER, 'MEDIA_SETTINGS')
+    enrollment = config.get('RescuerEnrollment')
+    need(type(enrollment) is dict and set(enrollment)==set(ENROLLMENT) and all(
+        type(enrollment[k]) is type(v) and enrollment[k]==v for k,v in ENROLLMENT.items()), 'ENROLLMENT_SETTINGS')
+    return dict(runtimeContract=PREQUAL_RUNTIME, **dict(zip(MEDIA_KEYS, flags)), mediaExpectedBucketOwnerPresent=True,
+                rescuerEnrollmentPresent=True, rescuerEnrollmentEnabled=enrollment['Enabled'], rescuerRulesVersionPresent=True,
+                rescuerPolicyVersionPresent=True, rescuerMaxAttemptsPresent=True, rescuerWindowMinutesPresent=True)
 
 
-def runtime_view(pid):
+def runtime_view(pid, expected_hash=RUNTIME_HASH, expected_contract=LEGACY_RUNTIME):
     data, st = secure_read(RUNTIME, 1048576, 1654, 0o600)
-    need(sha(data) == RUNTIME_HASH and run('/usr/bin/findmnt','-n','-o','FSTYPE','-T',RUNTIME).strip() == b'tmpfs', 'RUNTIME_PIN')
+    need(sha(data) == expected_hash and run('/usr/bin/findmnt','-n','-o','FSTYPE','-T',RUNTIME).strip() == b'tmpfs', 'RUNTIME_PIN')
     # Match Docker's declared bind to the actual mount namespace without starting a process in the container.
     with open(f'/proc/{pid}/mountinfo','rb') as f:
         raw = f.read(524289)
@@ -188,7 +204,7 @@ def runtime_view(pid):
     need(len(raw) <= 524288 and len(rows) == 1 and b'ro' in rows[0][5].split(b',') and rows[0][rows[0].index(b'-')+1] == b'tmpfs', 'KERNEL_MOUNT_READ_ONLY')
     seen, mounted = secure_read(f'/proc/{pid}/root'+RUNTIME, 1048576, 1654, 0o600)
     need(meta(st) == meta(mounted) and data == seen, 'MOUNT_BYTES')
-    return dict(uid=1654,gid=1654,mode='0600',size=st.st_size,fstype='tmpfs'), media_settings(data)
+    return dict(uid=1654,gid=1654,mode='0600',size=st.st_size,fstype='tmpfs'), runtime_contract(data, expected_contract)
 
 
 def classify(rows):
@@ -255,17 +271,16 @@ def collect(instance,image,trace,since):
     boot,unit,daemon=boot_id(),unit_properties(),daemon_pid()
     cid,pid,started=image_view(image)
     materializer(unit,instance)
-    meta0,media=runtime_view(pid)
+    meta0,contract=runtime_view(pid)
     need(http('127.0.0.1',8080,'GET','/health',32)==b'Healthy','LOCAL_HEALTH')
     found=observed_trace(boot,cid,daemon,started,trace,request)
     need(boot_id()==boot and unit_properties()==unit and daemon_pid()==daemon and image_view(image)==(cid,pid,started) and
-         runtime_view(pid)==(meta0,media),'OBSERVATION_DRIFT')
-    need(type(media) is list and len(media)==5 and all(type(v) is bool and v for v in media),'MEDIA_SETTINGS')
+         runtime_view(pid)==(meta0,contract),'OBSERVATION_DRIFT')
     stamp=dt.datetime.now(dt.timezone.utc).isoformat(timespec='milliseconds').replace('+00:00','Z')
     return dict(instanceId=instance,hostname=HOSTS[instance][0],timestampUtc=stamp,serviceActive=True,containerId=cid,
         runningImageDigest=image,runtimeFileSha256=RUNTIME_HASH,runtimeMountReadOnly=True,materializerSha256=TREE,
         localHealthStatus=200,startupClassification='PASS',traceFound=found,traceStatusCode=401 if found else None,
-        traceRouteMatch=found,**dict(zip(MEDIA_KEYS,media)))
+        traceRouteMatch=found,**{key: contract[key] for key in MEDIA_KEYS})
 
 
 def safe_result(argv):

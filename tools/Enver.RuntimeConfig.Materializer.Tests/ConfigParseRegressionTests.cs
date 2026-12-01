@@ -159,7 +159,56 @@ internal static class ConfigParseRegressionTests
             Check(await Enver.RuntimeConfig.Materializer.Program.Run(["--materialize"], whole, output, new()) == 0);
             Check(whole.Store.Committed && whole.Store.FinalReadsBeforeRename == 0 && whole.Store.TemporaryReads == 1);
             Check(whole.Reads == 4 && canaries.All(c => !output.ToString().Contains(c, StringComparison.Ordinal)));
+            BindingDiagnostic.FileBinding(final, ValidationTarget.FinalFile, trace);
             cases++;
+
+            // Real defaults hold Enabled=false. The materialized true variant wins when the API reads its final provider.
+            var active = RuntimeMapping.Map(good, enrollmentEnabled: true);
+            foreach (var (section, key) in new[] { ("Media", "ExpectedBucketOwner"), ("RescuerEnrollment", "RulesVersion"),
+                ("RescuerEnrollment", "PolicyVersion"), ("RescuerEnrollment", "MaxAttempts"), ("RescuerEnrollment", "WindowMinutes") })
+            {
+                var missing = active.DeepClone().AsObject();
+                missing[section]!.AsObject().Remove(key);
+                Reject(missing);
+            }
+            foreach (var value in new JsonNode?[] { null, JsonValue.Create(""), JsonValue.Create("123"), JsonValue.Create("a23456789012"),
+                JsonValue.Create("１２３４５６７８９０１２"), JsonValue.Create(926925605666L) })
+            {
+                var wrong = active.DeepClone().AsObject();
+                wrong["Media"]!["ExpectedBucketOwner"] = value;
+                Reject(wrong);
+            }
+            foreach (var (key, value) in new (string, JsonNode?)[] { ("Enabled", JsonValue.Create("true")),
+                ("RulesVersion", JsonValue.Create("-bad")), ("PolicyVersion", JsonValue.Create("has spaces")),
+                ("MaxAttempts", JsonValue.Create("10")), ("MaxAttempts", JsonValue.Create(0)), ("WindowMinutes", JsonValue.Create(1441)) })
+            {
+                var wrong = active.DeepClone().AsObject();
+                wrong["RescuerEnrollment"]![key] = value;
+                Reject(wrong);
+            }
+            File.WriteAllText(final, active.ToJsonString());
+            BindingDiagnostic.FileBinding(final, ValidationTarget.FinalFile, trace);
+            var defaultsOnly = BindingDiagnostic.Defaults().Build();
+            var effective = Enver.API.Composition.RuntimeConfiguration.AddRuntimeFile(BindingDiagnostic.Defaults()
+                .AddInMemoryCollection(new Dictionary<string, string?> { ["Media:ExpectedBucketOwner"] = "000000000000" }), final).Build();
+            using (defaultsOnly as IDisposable)
+            using (effective as IDisposable)
+            {
+                Check(defaultsOnly["RescuerEnrollment:Enabled"] == "False" && effective["RescuerEnrollment:Enabled"] == "True");
+                Check(effective["Media:ExpectedBucketOwner"] == RuntimeMapping.MediaBucketOwner);
+            }
+            cases++;
+
+            void Reject(JsonObject candidate)
+            {
+                try { BindingDiagnostic.InMemory(candidate, trace); Check(false); }
+                catch (DeliveryFailure error)
+                {
+                    Check(trace.Current == DeliveryPhase.ConfigBindingValidation && trace.Target == ValidationTarget.Memory &&
+                        error.InnerException is null && canaries.All(c => !error.ToString().Contains(c, StringComparison.Ordinal)));
+                }
+                cases++;
+            }
         }
         catch (Exception error)
         {

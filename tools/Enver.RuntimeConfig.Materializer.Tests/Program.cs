@@ -20,7 +20,7 @@ var good = new Dictionary<string, string>
     ["jwt"] = JsonSerializer.Serialize(new { activeKid = "local", keys = new[] { new { kid = "local", keyBase64 = Convert.ToBase64String(Enumerable.Repeat((byte)2, 32).ToArray()) } } })
 };
 var runtime = await Enver.RuntimeConfig.Materializer.Program.MapAndValidate(new FakeReader(good), default);
-Assert(runtime.Count == 6);
+Assert(runtime.Count == 8);
 Assert(runtime["RateLimiting"]!["MaxActivePartitions"]!.GetValue<int>() == 5000);
 Assert(runtime["AuthenticationComposition"]!["QuotaGeneration"]!.GetValue<string>() == RuntimeMapping.Generation);
 Assert(runtime["Redis"]!["NamespacePrefix"]!.GetValue<string>() == "enver:development");
@@ -28,9 +28,11 @@ Assert(runtime["MongoDb"]!["DatabaseName"]!.GetValue<string>() == "enver_develop
 // Fake earlier providers cannot override the final runtime provider (same API extension).
 using (var memory = new MemoryStream(JsonSerializer.SerializeToUtf8Bytes(runtime)))
 {
+    using var raw = JsonDocument.Parse(memory);
+    memory.Position = 0;
     var config = BindingDiagnostic.Defaults().AddInMemoryCollection(new Dictionary<string, string?>
         { ["Redis:NamespacePrefix"] = "earlier-provider", ["Jwt:ActiveKid"] = "earlier-provider" }).AddJsonStream(memory).Build();
-    try { BindingDiagnostic.Validate(config); Assert(config["Redis:NamespacePrefix"] == "enver:development"); }
+    try { BindingDiagnostic.Validate(config, raw.RootElement); Assert(config["Redis:NamespacePrefix"] == "enver:development"); }
     finally { (config as IDisposable)?.Dispose(); }
 }
 var secretValues = new[] { canary, JsonNode.Parse(good["hmac"])!["keyBase64"]!.GetValue<string>(), JsonNode.Parse(good["jwt"])!["keys"]![0]!["keyBase64"]!.GetValue<string>() };
@@ -58,7 +60,7 @@ using (var fake = new FakeSecretsClient(good))
 {
     var mapped = await Enver.RuntimeConfig.Materializer.Program.MapAndValidate(new PinnedSecretReader(fake), default);
     Assert(fake.Calls.SequenceEqual(Pins.All));
-    Assert(mapped.Count == 6);
+    Assert(mapped.Count == 8);
     fake.BadVersion = true;
     await MustFail(new PinnedSecretReader(fake));
     fake.BadVersion = false; fake.Throw = true;
@@ -79,6 +81,22 @@ Assert(secretValues.All(s => !captured.ToString().Contains(s, StringComparison.O
 // The production CLI accepts two fixed switches, never payload argv. Fakes bypass CLI only in-process.
 if (count != 47) throw new Exception("Existing assertion count changed.");
 Console.WriteLine($"Existing assertions: {count}/{count} PASS; canary leak checks PASS; AWS/network/API/Redis/Dynamo calls=0.");
+var oldMedia = JsonNode.Parse("""
+    {"BucketName":"enver-dev-media-926925605666","Region":"us-east-1","UploadSigningInstanceRole":"enver-dev-api-runtime",
+     "MaxReservationsPerWindow":10,"ReservationWindowMinutes":10}
+    """);
+var media = runtime["Media"]!.DeepClone().AsObject();
+Assert(media["ExpectedBucketOwner"]!.GetValue<string>() == "926925605666");
+Assert(media.Remove("ExpectedBucketOwner") && JsonNode.DeepEquals(media, oldMedia));
+Assert(JsonNode.DeepEquals(runtime["RescuerEnrollment"], JsonNode.Parse("""
+    {"Enabled":false,"RulesVersion":"academic-v1","PolicyVersion":"academic-policy-v1","MaxAttempts":10,"WindowMinutes":10}
+    """)));
+var enabledRuntime = RuntimeMapping.Map(good, enrollmentEnabled: true);
+BindingDiagnostic.InMemory(enabledRuntime);
+Assert(enabledRuntime["RescuerEnrollment"]!["Enabled"]!.GetValue<bool>());
+enabledRuntime["RescuerEnrollment"]!["Enabled"] = false;
+Assert(JsonNode.DeepEquals(enabledRuntime, runtime));
+Console.WriteLine("Runtime projection and both 010 variants: 5/5 assertions PASS.");
 await ObservabilityTests.Run(good, secretValues);
 await ConfigParseRegressionTests.Run(good, secretValues);
 await IdentityContractTests.Run();

@@ -8,16 +8,41 @@ const runtime='fabb7f3513639c16631f0bea6b97b6950dcdd3fa63f92d2c296e479e58c949e3'
 const media=['enver-dev-media-926925605666','us-east-1','enver-dev-api-runtime',10,10];
 const route='POST:/api/v1/media/presign';
 const origin='https://d3htt8nzgp6ksn.cloudfront.net';
+export const prequalificationManifest='sha256:d58d580c6a549b70d11267237c7dee4762710b1fe237f9dec3abe1fe5fca7bf0';
 function check(ok, code){if(!ok) throw Error(code);}
-export function verifyRuntime(pin, manifest, evidence) {
-  const e=evidence ?? {};
+function verifyIdentity(pin, manifest, e) {
   check(e.instance === pin.instance && e.manifest === manifest && digest.test(e.config ?? '') && hex64.test(e.container ?? '') &&
     /^[a-f0-9]{32}$/.test(e.boot ?? '') && Number.isSafeInteger(e.started) && e.started > 0, 'RUNTIME_IDENTITY');
-  check(e.tree === tree && e.runtime === runtime && Array.isArray(e.media) && e.media.length === 5 &&
-    media.every((value,i)=>e.media[i] === value) && e.readonly === true, 'RUNTIME_CONFIGURATION');
   check(e.service === 'active' && e.health === 200 && e.healthClass === 'Healthy' && e.albInstance === pin.instance &&
     e.albPort === 8080 && e.albHealth === 'healthy' && e.startup === 'CLEAN', 'RUNTIME_READINESS');
   return {instance:e.instance, manifest:e.manifest, config:e.config, container:e.container, boot:e.boot, started:e.started};
+}
+export function verifyRuntime(pin, manifest, evidence) {
+  const e=evidence ?? {};
+  check(manifest !== prequalificationManifest, 'RELEASE_RUNTIME_CONTRACT_REQUIRED');
+  const identity=verifyIdentity(pin,manifest,e);
+  check(e.tree === tree && e.runtime === runtime && Array.isArray(e.media) && e.media.length === 5 &&
+    media.every((value,i)=>e.media[i] === value) && e.readonly === true, 'RUNTIME_CONFIGURATION');
+  return identity;
+}
+
+const prequal = Object.freeze({runtimeContract:'runtime-010-media-v2', MediaBucketNameExact:true, MediaRegionExact:true,
+  MediaUploadSigningRoleExact:true, MediaMaxReservationsExact:true, MediaReservationWindowExact:true,
+  mediaExpectedBucketOwnerPresent:true, rescuerEnrollmentPresent:true, rescuerEnrollmentEnabled:false,
+  rescuerRulesVersionPresent:true, rescuerPolicyVersionPresent:true, rescuerMaxAttemptsPresent:true, rescuerWindowMinutesPresent:true});
+
+// Local review only. Pins must come from separately qualified evidence, never from the observed receipt.
+export function verifyPrequalificationRuntime(pin, manifest, evidence, approved) {
+  const e=evidence ?? {};
+  check(manifest === prequalificationManifest && approved?.manifest === manifest && digest.test(approved?.config ?? '') && hex64.test(approved?.tree ?? '') &&
+    hex64.test(approved?.runtime ?? '') && approved.tree !== tree && approved.runtime !== runtime, 'RELEASE_RUNTIME_PINS_REQUIRED');
+  const identity=verifyIdentity(pin,manifest,e);
+  check(e.config === approved.config && e.tree === approved.tree && e.runtime === approved.runtime && e.readonly === true,
+    'RUNTIME_CONFIGURATION');
+  const projection=e.runtimeContractEvidence ?? {};
+  check(Object.keys(projection).length === Object.keys(prequal).length &&
+    Object.entries(prequal).every(([key,value])=>Object.hasOwn(projection,key)&&projection[key]===value), 'RELEASE_RUNTIME_CONTRACT');
+  return identity;
 }
 export function verifyChallenge(pin, release, raw) {
   const {before,after,response,journal,requestAt,observedAt,deadline}=raw ?? {};
