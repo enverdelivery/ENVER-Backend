@@ -6,7 +6,11 @@ import {classify, parseTrx, aggregate, policy, policyHash, digest, validateRun, 
 import {assessTrivy, verifyContract, contractMethods, iacSourcePaths} from '../ci/pipeline.mjs';
 import {hardeningDecision} from '../ci/hardening.mjs';
 import {validateApproval} from '../deploy/candidates.mjs';
-import {compensate, rollbackOrder, AWSPlane, validateDispatch} from '../deploy/deploy.mjs';
+import {AWSPlane, validateDispatch} from '../deploy/deploy.mjs';
+import {evidencePin} from '../deploy/host-evidence-pin.mjs';
+import {sameRun} from '../deploy/same-run.mjs';
+import {BudgetExceeded} from '../deploy/session-budget.mjs';
+import {release, sealPass} from '../deploy/single-target-gate.mjs';
 
 test('uncertain diff runs every technical control', () => {
   const s = classify([], true);
@@ -91,15 +95,67 @@ test('foreign run, PR event and different workflow are rejected', () => {
   validateRun(run, run.head_sha, 'ci');
   for (const patch of [{head_branch: 'main'}, {event: 'pull_request'}, {path: '.github/workflows/other.yml'}, {head_repository: {full_name: 'fork/repo'}}]) assert.throws(() => validateRun({...run, ...patch}, run.head_sha, 'ci'));
 });
-function state(nodes) { return {nodes, previousDigest: 'sha256:' + 'a'.repeat(64), deploymentOutcome: 'FAILED'}; }
-function plane(calls, fail = '') { return {
-  async reconcile(n) { calls.push('reconcile ' + n); if (fail === 'reconcile ' + n) throw Error('uncertain'); },
-  async restore(n) { calls.push('restore ' + n); if (fail === 'restore ' + n) throw Error('fixture'); },
-  async ready(n) { calls.push('ready ' + n); }, async finalHealth() { calls.push('final health'); },
-}; }
-test('A failure only compensates A and remains FAILED', async () => { const calls = [], s = state({A: {attempted: true}, B: {}}); await compensate(s, plane(calls)); assert.deepEqual(calls, ['restore A', 'ready A', 'final health']); assert.equal(s.deploymentOutcome, 'FAILED'); assert.equal(s.rollbackOutcome, 'PASS'); });
-test('B and final-health failures compensate B then A', async () => { const calls = [], s = state({A: {attempted: true}, B: {attempted: true}}); await compensate(s, plane(calls)); assert.deepEqual(rollbackOrder(s), ['B', 'A']); assert.deepEqual(calls, ['restore B', 'ready B', 'restore A', 'ready A', 'final health']); assert.equal(s.deploymentOutcome, 'FAILED'); });
-test('uncertain SSM state is reconciled before restore; no blind retry', async () => { const calls = [], s = state({A: {attempted: true}, B: {attempted: true, uncertain: true}}); await compensate(s, plane(calls, 'reconcile B')); assert.equal(calls.includes('restore B'), false); assert.equal(calls.includes('restore A'), false); assert.equal(s.rollbackOutcome, 'BLOCKED'); assert.equal(s.deploymentOutcome, 'FAILED'); });
+const fixtureNow = Date.parse('2026-11-30T21:00:00.000Z');
+const instances = policy.aws.instances;
+function selectedRun(target = 'A') {
+  const s = {repository: policy.repository, sha: 'a'.repeat(40), run: '123', attempt: '1',
+    deploymentId: '123-1', target, instance: instances[target], nodes: {[target]: {}},
+    previousDigest: release.previous, documentHash: release.document.hash, evidenceDocumentHash: evidencePin.hash,
+    candidate: {sha: release.source, manifestDigest: release.candidate, hardeningRun: '46355527838', hardeningAttempt: '1', createdAt: release.created, expiresAt: release.expires},
+    rollbackApproval: {manifestDigest: release.previous, expiresAt: '2026-12-01T20:01:25.444Z'}};
+  const old = {instance: s.instance, manifest: release.previous, config: 'sha256:d5c0310a27d9953e203470ba357905f657daebd81db3998d922dbb7e853144d0',
+    runtime: 'fabb7f3513639c16631f0bea6b97b6950dcdd3fa63f92d2c296e479e58c949e3',
+    tree: '541fc5237a287c562ef4ac9be3acde4dfdd54ba1c5b7f21726cc8bfa200cc579',
+    container: 'c'.repeat(64), media: 5, readonly: true, service: true, health: 200, alb: true, startup: 'PASS'};
+  const checks = {digest: true, materializer: true, media: true, mount: true, service: true, health: true, alb: true, startup: true, attribution: true, route: 401};
+  const calls = [], persisted = [];
+  const record = (event, {node, instance, deployment, digest}) => calls.push({event, node, instance, deployment, digest});
+  const io = {now: () => fixtureNow, persist: state => persisted.push(structuredClone(state)),
+    async baseline(scope) { record('baseline', scope); return old; },
+    async recovery(scope) { record('recovery', scope); return old; },
+    async fixed(scope) { record(scope.op, scope); return {instance: scope.instance, operation: scope.op, digest: scope.digest, recoveryRequired: false}; },
+    async target(scope) { record('target', scope); },
+    async checks(scope) {
+      record('checks', scope);
+      return {instance: scope.instance, deployment: scope.deployment, manifest: release.candidate, config: release.config,
+        checks, trace: 'a'.repeat(32), proofSha256: 'a'.repeat(64), journal: 'EXACT_SELECTED_CONTAINER_MATCH', presigns: 0, uploads: 0};
+    },
+  };
+  return {s, io, calls, persisted};
+}
+function assertSelectedCalls(f, steps, target = 'A') {
+  assert.deepEqual(f.calls.map(c => [c.event, c.node, c.instance, c.deployment]), steps.map(event => [event, target, instances[target], '123-1']));
+  assert.ok(f.persisted.length > 0);
+  assert.ok(f.persisted.every(s => s.deploymentId === '123-1' && Object.keys(s.nodes).join() === target));
+}
+test('A finalizes after selected-host checks and verifies before sealing PASS', async () => {
+  const f = selectedRun();
+  assert.equal(await sameRun(f.s, f.io, instances), 'SUCCEEDED');
+  assertSelectedCalls(f, ['baseline', 'snapshot', 'deploy', 'verify', 'checks', 'finalize', 'verify', 'target']);
+  assert.equal(f.s.hostPass.target, 'A'); assert.equal(f.s.hostPass.finalized, true);
+  assert.equal(f.s.hostPass.deploymentId, '123-1'); assert.equal(f.s.hostPassSha256, sealPass(f.s.hostPass));
+  assert.equal(f.s.hostPass.documentHash, release.document.hash); assert.equal(f.s.hostPass.evidenceDocumentHash, evidencePin.hash);
+});
+test('A failure restores only A under the original deployment ID and verifies the old baseline', async () => {
+  const f = selectedRun(), checks = f.io.checks;
+  f.io.checks = async scope => { await checks(scope); throw Error('synthetic evidence failure'); };
+  assert.equal(await sameRun(f.s, f.io, instances), 'BLOCKED_RECOVERED');
+  assertSelectedCalls(f, ['baseline', 'snapshot', 'deploy', 'verify', 'checks', 'restore', 'verify', 'recovery']);
+  assert.deepEqual(f.calls.slice(-3).map(c => c.digest), [release.previous, release.previous, release.previous]);
+  assert.equal(f.s.nodes.A.restoreIntent, true); assert.equal(f.s.hostPass, undefined);
+});
+test('B needs separate authority, and no selected-host transaction accepts mixed A/B state', async () => {
+  const f = selectedRun('B');
+  await assert.rejects(() => sameRun(f.s, f.io, instances), {message: 'SEALED_FINALIZED_A_REQUIRED'});
+  assert.deepEqual(f.calls, []); assert.deepEqual(f.persisted, []);
+  f.s.nodes.A = {};
+  await assert.rejects(() => sameRun(f.s, f.io, instances), {message: 'TARGET_SCOPE'});
+  assert.deepEqual(f.calls, []); assert.deepEqual(f.persisted, []);
+  const entry = fs.readFileSync(path.join(root, 'scripts/deploy/deploy.mjs'), 'utf8');
+  const live = entry.slice(entry.indexOf('async function execute('));
+  const guard = live.indexOf("requireThat(plan.node === 'A', 'B_ROLLOUT_SEPARATE_AUTHORIZATION_REQUIRED', 'BLOCKED');");
+  assert.ok(guard >= 0 && guard < live.indexOf('new SessionBudget(') && guard < live.indexOf('new PreflightGitHub('));
+});
 test('workflows count names triggers and immutable action pins', () => {
   const dir = path.join(root, '.github/workflows');
   assert.deepEqual(fs.readdirSync(dir).sort(), ['ci.yml', 'deploy-dev.yml', 'hardening.yml']);
@@ -121,8 +177,11 @@ test('workflows count names triggers and immutable action pins', () => {
     const text = fs.readFileSync(path.join(dir, file), 'utf8');
     for (const [, action] of text.matchAll(/uses: ([^\s#]+)/g)) assert.ok(action.startsWith('./') || /@[a-f0-9]{40}$/.test(action), action);
     const count = [...text.matchAll(/^  [a-z_]+:\s*$/gm)].filter(m => m.index > text.indexOf('\njobs:')).length;
-    assert.equal(count, file === 'ci.yml' ? 12 : 10);
+    assert.equal(count, {'ci.yml': 12, 'deploy-dev.yml': 1, 'hardening.yml': 10}[file]);
   }
+  assert.deepEqual([...yaml.split('\njobs:')[1].matchAll(/^  ([a-z_]+):\s*$/gm)].map(m => m[1]), ['selected_host']);
+  assert.equal([...yaml.matchAll(/uses: aws-actions\/configure-aws-credentials@/g)].length, 1);
+  assert.match(yaml, /role-duration-seconds: 3600/);
 });
 test('SSM document is deterministic fixed source without shell input interpolation', () => {
   const agent = fs.readFileSync(path.join(root, 'scripts/deploy/remote_agent.py'), 'utf8').replaceAll('\r\n', '\n');
@@ -146,25 +205,51 @@ test('official dependency comparison endpoint is allowed, path traversal is not'
   await assert.rejects(() => api.request('/repos/../other'));
 });
 test('SSM destination/operation/digest rejection precedes any AWS call', async () => {
-  const s = {...state({A: {}, B: {}}), run: '123', attempt: '1', candidate: {manifestDigest: 'sha256:' + 'a'.repeat(64)}};
-  const p = new AWSPlane(s); p.aws = () => { throw Error('AWS must not be reached'); };
-  await assert.rejects(() => p.remote('C', 'deploy'));
-  await assert.rejects(() => p.remote('A', 'shell'));
-  await assert.rejects(() => p.remote('A', 'deploy', 'latest'));
+  const {s} = selectedRun();
+  const p = new AWSPlane(s); p.aws = () => assert.fail('AWS must not be reached');
+  await assert.rejects(() => p.remote('C', 'deploy', release.candidate), {message: 'TARGET_SCOPE'});
+  await assert.rejects(() => p.remote('B', 'deploy', release.candidate), {message: 'TARGET_SCOPE'});
+  await assert.rejects(() => p.remote('A', 'shell', release.candidate), {code: 'REMOTE_OPERATION'});
+  await assert.rejects(() => p.remote('A', 'deploy', 'latest'), {code: 'IMAGE_SCOPE'});
 });
-test('lost SendCommand response is not retried and retains uncertain state', async () => {
-  const s = {...state({A: {attempted: true}, B: {}}), run: '123', attempt: '1', candidate: {manifestDigest: 'sha256:' + 'a'.repeat(64)}};
-  const p = new AWSPlane(s), calls = [];
-  p.aws = (service, operation) => { calls.push(operation); throw Error('synthetic transport uncertainty'); };
-  await assert.rejects(() => p.remote('A', 'deploy'));
-  assert.deepEqual(calls, ['send-command']); assert.equal(s.nodes.A.uncertain, true);
-  await assert.rejects(() => p.reconcile('A', s.nodes.A.mutationCommandId));
-  assert.deepEqual(calls, ['send-command']);
+for (const commandId of [null, '00000000-0000-0000-0000-000000000001']) test(`unresolved ${commandId ? 'known CommandId' : 'SendCommand response'} is critical with no redispatch or new DeploymentId`, async t => {
+  const f = selectedRun();
+  const p = new AWSPlane(f.s, f.io.persist, undefined, () => assert.fail('Unexpected native AWS invocation'));
+  const sends = [], polls = [], fixed = f.io.fixed;
+  t.mock.method(p, 'aws', (service, operation, args) => {
+    sends.push([service, operation, args]);
+    if (!commandId) throw Error('synthetic lost SendCommand response');
+    return {Command: {CommandId: commandId, DocumentName: release.document.name, InstanceIds: [instances.A]}};
+  });
+  t.mock.method(p, 'reconcile', async (node, id, stage) => {
+    polls.push([node, id]); throw new BudgetExceeded(stage.name);
+  });
+  f.io.fixed = async scope => {
+    const ack = await fixed(scope);
+    return scope.op === 'deploy' ? p.remote(scope.node, scope.op, scope.digest, scope.stage) : ack;
+  };
+  assert.equal(await sameRun(f.s, f.io, instances), 'CRITICAL_RECONCILE_NO_REDISPATCH');
+  assertSelectedCalls(f, ['baseline', 'snapshot', 'deploy']);
+  assert.equal(f.s.nodes.A.uncertain, true); assert.equal(f.s.nodes.A.fixedCommand.id, commandId);
+  assert.equal(f.s.hostPass, undefined); assert.equal(f.s.nodes.A.restoreIntent, undefined);
+  assert.equal(sends.length, 1); assert.deepEqual(sends[0].slice(0, 2), ['ssm', 'send-command']);
+  const argv = sends[0][2], value = flag => argv[argv.indexOf(flag) + 1];
+  assert.equal(value('--instance-ids'), instances.A);
+  assert.deepEqual(JSON.parse(value('--parameters')).DeploymentId, ['123-1']);
+  assert.deepEqual(polls, commandId ? [['A', commandId], ['A', commandId]] : []);
+  await assert.rejects(() => sameRun(f.s, f.io, instances), {message: 'EXISTING_TRANSACTION_NO_REDISPATCH'});
+  assert.equal(sends.length, 1); assertSelectedCalls(f, ['baseline', 'snapshot', 'deploy']);
 });
-test('failed B compensation does not endanger known healthy A', async () => {
-  const calls = [], s = state({A: {attempted: true}, B: {attempted: true}});
-  await compensate(s, plane(calls, 'restore B'));
-  assert.equal(calls.includes('restore A'), false); assert.equal(s.rollbackOutcome, 'BLOCKED'); assert.equal(s.deploymentOutcome, 'FAILED');
+test('an unresolved finalize cannot issue restore, target B, or seal PASS', async () => {
+  const f = selectedRun(), fixed = f.io.fixed;
+  f.io.fixed = async scope => {
+    const ack = await fixed(scope);
+    if (scope.op === 'finalize') throw new BudgetExceeded(scope.stage.name);
+    return ack;
+  };
+  assert.equal(await sameRun(f.s, f.io, instances), 'CRITICAL_RECONCILE_NO_REDISPATCH');
+  assertSelectedCalls(f, ['baseline', 'snapshot', 'deploy', 'verify', 'checks', 'finalize']);
+  assert.equal(f.s.hostPass, undefined); assert.equal(f.s.nodes.A.restoreIntent, undefined);
 });
 test('dispatch validates human triggering actor, develop, first attempt and explicit allowlist', () => {
   const env = {GITHUB_REPOSITORY: policy.repository, GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_REF: 'refs/heads/develop', GITHUB_ACTOR: 'operator', GITHUB_TRIGGERING_ACTOR: 'operator', GITHUB_RUN_ATTEMPT: '1', ENVER_DEPLOY_ACTORS: 'operator', ENVER_ENVIRONMENT: 'development'};
