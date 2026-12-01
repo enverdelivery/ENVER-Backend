@@ -87,6 +87,10 @@ public sealed class AuthenticationApiFactory : WebApplicationFactory<Authenticat
     protected override IHost CreateHost(IHostBuilder builder)
     {
         builder.UseEnvironment(_dependencies.EnvironmentName);
+        // The minimal entry point selects enrollment registrations before Build(). Only
+        // these non-secret test settings must reach CreateBuilder via DeferredHostBuilder.
+        var enrollment = _configuration.Where(p => p.Key.StartsWith("RescuerEnrollment:", StringComparison.Ordinal));
+        if (enrollment.Any()) builder.ConfigureHostConfiguration(c => c.AddInMemoryCollection(enrollment));
         try
         {
             var host = base.CreateHost(builder);

@@ -63,10 +63,14 @@ public sealed class AuthenticationValidationCoordinator(IAuthenticationAdmission
 
     internal static ApiErrorField ToApi(AuthenticationValidationField field) => field switch
     {
-        AuthenticationValidationField.FullName => ApiErrorField.FullName, AuthenticationValidationField.Email => ApiErrorField.Email, AuthenticationValidationField.Password => ApiErrorField.Password, AuthenticationValidationField.Authorization => ApiErrorField.Authorization, _ => ApiErrorField.Body
+        AuthenticationValidationField.FullName => ApiErrorField.FullName, AuthenticationValidationField.Email => ApiErrorField.Email,
+        AuthenticationValidationField.Password => ApiErrorField.Password, AuthenticationValidationField.Authorization => ApiErrorField.Authorization,
+        AuthenticationValidationField.Phone => ApiErrorField.Phone, _ => ApiErrorField.Body
     };
     private static AuthenticationValidationField ToValidation(ApiErrorField field) => field switch
     {
-        ApiErrorField.FullName => AuthenticationValidationField.FullName, ApiErrorField.Email => AuthenticationValidationField.Email, ApiErrorField.Password => AuthenticationValidationField.Password, ApiErrorField.Authorization => AuthenticationValidationField.Authorization, _ => AuthenticationValidationField.Body
+        ApiErrorField.FullName => AuthenticationValidationField.FullName, ApiErrorField.Email => AuthenticationValidationField.Email,
+        ApiErrorField.Password => AuthenticationValidationField.Password, ApiErrorField.Authorization => AuthenticationValidationField.Authorization,
+        ApiErrorField.Phone => AuthenticationValidationField.Phone, _ => AuthenticationValidationField.Body
     };
 }

@@ -20,11 +20,16 @@ internal static class MediaServiceCollectionExtensions
             options.BucketName = section[nameof(MediaOptions.BucketName)];
             options.Region = section[nameof(MediaOptions.Region)];
             options.UploadSigningInstanceRole = section[nameof(MediaOptions.UploadSigningInstanceRole)];
+            options.ExpectedBucketOwner = section[nameof(MediaOptions.ExpectedBucketOwner)];
         });
-        services.AddSingleton<IMediaReservationStore>(sp => new MongoMediaReservationStore(sp.GetRequiredService<IMongoDatabase>(),
+        services.AddSingleton(sp => new MongoMediaReservationStore(sp.GetRequiredService<IMongoDatabase>(),
             sp.GetRequiredService<IOptions<MongoDbOptions>>().Value));
+        services.AddSingleton<IMediaReservationStore>(sp => sp.GetRequiredService<MongoMediaReservationStore>());
+        services.AddSingleton<IOrderMediaReservations>(sp => sp.GetRequiredService<MongoMediaReservationStore>());
         services.AddSingleton<IMediaSigningCredentials, InstanceRoleMediaSigningCredentials>();
         services.AddSingleton<IMediaUploadSigner, S3MediaUploadSigner>();
+        services.AddSingleton<IOrderMediaStorage, S3OrderMediaStorage>();
+        services.AddScoped<OrderMediaService>();
         services.AddSingleton(TimeProvider.System);
         services.AddScoped<MediaPresignService>();
     }

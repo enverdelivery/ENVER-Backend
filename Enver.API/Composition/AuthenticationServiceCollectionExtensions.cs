@@ -86,6 +86,8 @@ public static class AuthenticationServiceCollectionExtensions
         services.AddSingleton<IMongoClient>(p => p.GetRequiredService<MongoClientFactory>().Client);
         services.AddSingleton(p => p.GetRequiredService<IMongoClient>().GetDatabase(p.GetRequiredService<IOptions<MongoDbOptions>>().Value.DatabaseName));
         services.AddSingleton<IUserStore>(p => new MongoUserStore(p.GetRequiredService<IMongoDatabase>(), p.GetRequiredService<IOptions<MongoDbOptions>>().Value));
+        services.AddSingleton(p => new MongoUserProfileStore(p.GetRequiredService<IMongoDatabase>(), p.GetRequiredService<IOptions<MongoDbOptions>>().Value));
+        services.AddSingleton<IRegistrationPhoneStore>(p => p.GetRequiredService<MongoUserProfileStore>());
         services.AddSingleton(p => new MongoUsersInitializer(p.GetRequiredService<IMongoDatabase>(), p.GetRequiredService<IOptions<MongoDbOptions>>().Value));
         services.AddSingleton(p => new RedisConnections(p.GetRequiredService<IOptions<RedisOptions>>().Value));
         services.AddSingleton(p => new RedisSecurityStateGuard(p.GetRequiredService<RedisConnections>(), p.GetRequiredService<IOptions<RedisOptions>>().Value));

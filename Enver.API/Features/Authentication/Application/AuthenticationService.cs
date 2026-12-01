@@ -2,6 +2,7 @@ using Enver.API.Features.Authentication.Application.Ports;
 using Enver.API.Features.Authentication.Application.Quotas;
 using Enver.API.Features.Authentication.Core;
 using Enver.API.Features.Authentication.Validation;
+using Enver.API.Features.Users.Validation;
 using Enver.API.Http;
 
 namespace Enver.API.Features.Authentication.Application;
@@ -10,7 +11,7 @@ namespace Enver.API.Features.Authentication.Application;
 public sealed class AuthenticationService(IRegisterAdmission admission, IRegisterQuota quotas,
     InstitutionalEmailNormalizer email, AuthenticationInputValidator validator, IPasswordService passwords,
     IUserStore users, IAuthenticationEvents events, ILogoutControls logout, ITokenRevocationStore revocations, ILoginControls login,
-    ILoginTokenIssuer tokens)
+    ILoginTokenIssuer tokens, IRegistrationPhoneStore registrationPhones)
 {
     public async ValueTask<LoginResult> LoginAsync(LoginInput input, AuthenticationCanonicalOrigin? origin, RequestBudget budget)
     {
@@ -113,7 +114,7 @@ public sealed class AuthenticationService(IRegisterAdmission admission, IRegiste
             return Finish(new(RegistrationStatus.Unavailable));
         if (!input.ReadableBody) return Finish(new(RegistrationStatus.ValidationFailed, invalidFields: [AuthenticationValidationField.Body]));
 
-        // D012: identidad primero. Nombre/password se resuelven SOLO después de cuota admitida.
+        // D012: identidad primero. Los campos secundarios se resuelven después de cuota admitida.
         if (!email.TryNormalize(input.Email, out var normalized))
             return Finish(new(RegistrationStatus.ValidationFailed, invalidFields: [AuthenticationValidationField.Email]));
         var quota = await quotas.ConsumeAsync(normalized!, origin, budget).ConfigureAwait(false);
@@ -129,8 +130,11 @@ public sealed class AuthenticationService(IRegisterAdmission admission, IRegiste
         if (quota.Status != AuthenticationQuotaStoreStatus.Admitted || budget.Cause != BudgetCancellationCause.None)
             return Finish(new(RegistrationStatus.Unavailable));
         var assessment = validator.AssessCreation(input.FullName, input.Email, input.Password);
-        if (assessment.InvalidFields.Count > 0)
-            return Finish(new(RegistrationStatus.ValidationFailed, invalidFields: assessment.InvalidFields));
+        var invalidFields = assessment.InvalidFields;
+        if (input.InvalidPhoneType || (input.Phone is not null && !ProfileInput.IsValidPhone(input.Phone)))
+            invalidFields = [..invalidFields, AuthenticationValidationField.Phone];
+        if (invalidFields.Count > 0)
+            return Finish(new(RegistrationStatus.ValidationFailed, invalidFields: invalidFields));
         _ = validator.TryNormalizeFullName(input.FullName, out var name);
 
         // El hasher requiere contexto User. Identidad/instante pertenecen al backend y se reutilizan;
@@ -152,6 +156,18 @@ public sealed class AuthenticationService(IRegisterAdmission admission, IRegiste
         };
         events.Record(AuthenticationEventKind.Persistence, outcome);
         events.Record(AuthenticationEventKind.Dependency, outcome);
+        if (inserted.Status == UserInsertStatus.Confirmed && input.Phone is { } phone)
+        {
+            // Auth may be usable after a partial failure. Only the authenticated profile route can repair it.
+            var ready = budget.Cause == BudgetCancellationCause.None &&
+                await registrationPhones.InitializePhoneAsync(user.Id, phone, budget).ConfigureAwait(false) &&
+                budget.Cause == BudgetCancellationCause.None;
+            if (!ready)
+            {
+                events.Record(AuthenticationEventKind.Dependency, AuthenticationEventOutcome.Unavailable);
+                return Finish(new(RegistrationStatus.Unavailable));
+            }
+        }
         return Finish(inserted.Status switch
         {
             UserInsertStatus.Confirmed => new(RegistrationStatus.Confirmed, new(user.Id, user.FullName, user.NormalizedEmail)),

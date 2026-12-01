@@ -38,6 +38,7 @@ internal sealed class RegistrationTestScope : IAsyncDisposable
     private readonly List<HttpClient> clients = [];
     internal Capture Logs { get; } = new();
     internal IServiceProvider Services => hosts[0].Services;
+    internal IServiceProvider GetHostServices(int index) => hosts[index].Services;
     internal IMongoDatabase Database => Services.GetRequiredService<IMongoClient>().GetDatabase(databaseName);
     internal IMongoCollection<BsonDocument> Documents => Database.GetCollection<BsonDocument>("users");
     internal HttpClient Client => clients[0];

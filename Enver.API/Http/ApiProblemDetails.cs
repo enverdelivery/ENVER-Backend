@@ -6,7 +6,7 @@ using Microsoft.Extensions.DependencyInjection.Extensions;
 
 namespace Enver.API.Http;
 
-public enum ApiErrorField { FullName, Email, Password, Body, Authorization }
+public enum ApiErrorField { FullName, Email, Password, Body, Authorization, Phone }
 
 public sealed class ApiProblemDetails : IProblemDetailsWriter
 {
@@ -85,6 +85,7 @@ public sealed class ApiProblemDetails : IProblemDetailsWriter
 
     private static string FieldName(ApiErrorField field) => field switch
     {
-        ApiErrorField.FullName => "fullName", ApiErrorField.Email => "email", ApiErrorField.Password => "password", ApiErrorField.Body => "body", ApiErrorField.Authorization => "authorization", _ => throw new ArgumentOutOfRangeException(nameof(field))
+        ApiErrorField.FullName => "fullName", ApiErrorField.Email => "email", ApiErrorField.Password => "password", ApiErrorField.Body => "body",
+        ApiErrorField.Authorization => "authorization", ApiErrorField.Phone => "phone", _ => throw new ArgumentOutOfRangeException(nameof(field))
     };
 }

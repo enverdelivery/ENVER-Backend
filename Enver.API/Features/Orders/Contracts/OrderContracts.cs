@@ -33,8 +33,8 @@ public record OrderFeedItem(Guid Id, string Category, string Title, string Cost,
     string RequesterName, decimal? Rating, string? Faculty, string? ImageUrl)
 {
     // Compatibilidad Android V1: false no tiene significado de negocio.
-    public static OrderFeedItem From(Order order) => new(order.Id, OrderLabels.Category(order.Draft.Category),
-        order.Draft.Title, OrderLabels.Cost(order.Draft.Amount), false, order.RequesterName, null, null, null);
+    public static OrderFeedItem From(Order order, string? imageUrl = null) => new(order.Id, OrderLabels.Category(order.Draft.Category),
+        order.Draft.Title, OrderLabels.Cost(order.Draft.Amount), false, order.RequesterName, null, null, imageUrl);
 }
 
 public record OrderSummary(string Status, string DeliveryTime, DateTime CreatedAt, DateTime UpdatedAt,
@@ -42,9 +42,9 @@ public record OrderSummary(string Status, string DeliveryTime, DateTime CreatedA
     decimal? Rating, string? Faculty, string? ImageUrl)
     : OrderFeedItem(Id, Category, Title, Cost, Is100PercentYours, RequesterName, Rating, Faculty, ImageUrl)
 {
-    public static new OrderSummary From(Order order) => new(OrderLabels.Status(order.Status), OrderLabels.Delivery(order.Draft.DeliveryTime),
+    public static new OrderSummary From(Order order, string? imageUrl = null) => new(OrderLabels.Status(order.Status), OrderLabels.Delivery(order.Draft.DeliveryTime),
         order.CreatedAt, order.UpdatedAt, order.Id, OrderLabels.Category(order.Draft.Category), order.Draft.Title,
-        OrderLabels.Cost(order.Draft.Amount), false, order.RequesterName, null, null, null);
+        OrderLabels.Cost(order.Draft.Amount), false, order.RequesterName, null, null, imageUrl);
 }
 
 public sealed record OrderDetail(string? SpecialInstructions, OrderLocation? Location, Guid? MediaId,
@@ -52,9 +52,9 @@ public sealed record OrderDetail(string? SpecialInstructions, OrderLocation? Loc
     string Title, string Cost, bool Is100PercentYours, string RequesterName, decimal? Rating, string? Faculty, string? ImageUrl)
     : OrderSummary(Status, DeliveryTime, CreatedAt, UpdatedAt, Id, Category, Title, Cost, Is100PercentYours, RequesterName, Rating, Faculty, ImageUrl)
 {
-    public static OrderDetail From(Order order, Guid viewer)
+    public static OrderDetail From(Order order, Guid viewer, string? imageUrl = null)
     {
-        var summary = OrderSummary.From(order);
+        var summary = OrderSummary.From(order, imageUrl);
         var participant = order.IsParticipant(viewer);
         return new(participant ? order.Draft.SpecialInstructions : null, participant ? order.Draft.Location : null,
             participant ? order.Draft.MediaId : null, summary.Status, summary.DeliveryTime, summary.CreatedAt, summary.UpdatedAt,

@@ -143,7 +143,8 @@ public sealed partial class TokenValidationTests
         public JwtTokenIssuer Issuer { get; }
         public Store Store { get; } = new();
         public State State { get; } = new();
-        public Harness(Action<IServiceCollection>? configure = null, string? fixtureOrigin = null, TextWriter? safeOutput = null)
+        public Harness(Action<IServiceCollection>? configure = null, string? fixtureOrigin = null, TextWriter? safeOutput = null,
+            bool authRoutes = false)
         {
             var ring = new JwtKeyRing(new JwtOptions { Algorithm = "HS256", Issuer = "enver-api", Audience = "enver-mobile", LifetimeSeconds = 900,
                 ClockSkewSeconds = 30, ActiveKid = "A", Keys = [new() { Kid = "A", KeyBase64 = Convert.ToBase64String(key) }] },
@@ -164,6 +165,7 @@ public sealed partial class TokenValidationTests
                 services.AddSingleton<IAuthenticationSecurityState>(State); services.AddSingleton<ITokenRevocationStore>(Store);
                 services.AddSingleton<IAuthorizationHandler, RevocationAuthorizationHandler>();
                 services.AddSingleton<IAuthorizationMiddlewareResultHandler, AuthenticationAuthorizationResultHandler>();
+                if (authRoutes) services.AddSingleton(Issuer);
                 if (fixtureOrigin is not null) services.Configure<AuthenticationTransportOptions>(o =>
                 {
                     o.CloudFront.Enabled = true;
@@ -174,13 +176,34 @@ public sealed partial class TokenValidationTests
             {
                 app.UseMiddleware<RequestContextMiddleware>();
                 if (fixtureOrigin is not null) app.UseAuthenticationTransport();
-                app.UseRouting(); app.UseAuthentication(); app.UseAuthorization();
+                app.UseRouting();
+                if (authRoutes)
+                {
+                    app.Use(async (context, next) =>
+                    {
+                        context.Connection.RemoteIpAddress = System.Net.IPAddress.Loopback;
+                        context.Features.Set(AuthenticationOriginTrustContext.ApproveDirectConnection());
+                        await next(context);
+                    });
+                    app.UseMiddleware<AuthenticationRequestLimitsMiddleware>();
+                }
+                app.UseAuthentication(); app.UseAuthorization();
                 app.UseEndpoints(e =>
                 {
                     e.MapGet("/_jwt", () => "ok").RequireAuthorization();
                     e.MapGet("/_fallback", () => "ok");
                     e.MapPost("/_misused", () => "must-not-authorize").RequireAuthorization(AuthenticationPolicies.Logout);
-                    if (configure is not null) e.MapControllers();
+                    if (configure is not null)
+                    {
+                        var controllers = e.MapControllers();
+                        if (authRoutes) controllers.Add(endpoint =>
+                        {
+                            if (endpoint.Metadata.OfType<Microsoft.AspNetCore.Mvc.Controllers.ControllerActionDescriptor>()
+                                .SingleOrDefault() is not { ControllerName: "Authentication" } action) return;
+                            if (action.ActionName == "Register") endpoint.Metadata.Add(new AuthenticationRequestMetadata(AuthenticationOperation.Register));
+                            if (action.ActionName == "Login") endpoint.Metadata.Add(new AuthenticationRequestMetadata(AuthenticationOperation.Login));
+                        });
+                    }
                 });
             })).Start(); Server = application.GetTestServer(); client = Server.CreateClient();
         }

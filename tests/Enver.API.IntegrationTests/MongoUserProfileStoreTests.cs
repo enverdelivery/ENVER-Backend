@@ -38,4 +38,22 @@ public sealed class MongoUserProfileStoreTests(AuthenticationDependenciesFixture
         Assert.Equal(BsonBinarySubType.UuidStandard, raw["_id"].AsBsonBinaryData.SubType);
         Assert.Equal(new[] { "_id", "activeRole", "fullName", "phone" }, raw.Names.Order());
     });
+
+    [Fact]
+    public Task Registration_initialization_confirms_matching_phone_without_overwriting_existing_profile() => Mongo024IntegrationScope.SafelyAsync(async () =>
+    {
+        await using var scope = new Mongo024IntegrationScope(fixture);
+        await Mongo026Evidence.WarmAsync(scope.Client);
+        var store = new MongoUserProfileStore(scope.Database, scope.Options);
+        var id = Guid.NewGuid();
+        const string original = "+525512345678";
+        const string changed = "+525500000000";
+        using var budget = new RequestBudget(8000, default);
+        Assert.True(await store.InitializePhoneAsync(id, original, budget));
+        Assert.Equal(new UserProfile(null, original, ActiveRole.Solicitante), (await store.ReadAsync(id, budget)).Profile);
+        Assert.True(await store.InitializePhoneAsync(id, original, budget));
+        Assert.Equal(ProfileStoreStatus.Confirmed, (await store.UpdateAsync(id, new("Perfil", true, changed, ActiveRole.Rescatista), budget)).Status);
+        Assert.False(await store.InitializePhoneAsync(id, original, budget));
+        Assert.Equal(new UserProfile("Perfil", changed, ActiveRole.Rescatista), (await store.ReadAsync(id, budget)).Profile);
+    });
 }

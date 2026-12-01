@@ -1,4 +1,6 @@
 using System.Collections.Concurrent;
+using System.Net.Http.Headers;
+using System.Text;
 using System.Text.Json;
 using Enver.API.Configuration;
 using Enver.API.Features.Users.Application;
@@ -12,6 +14,7 @@ using Microsoft.Extensions.Options;
 using MongoDB.Bson;
 using MongoDB.Driver;
 using MongoDB.Driver.Core.Events;
+using StackExchange.Redis;
 using static Enver.API.IntegrationTests.OrdersIntegrationTests;
 
 namespace Enver.API.IntegrationTests;
@@ -28,7 +31,8 @@ public sealed class RescuerEnrollmentIntegrationTests(AuthenticationDependencies
     [Fact]
     public async Task Default_composition_is_disabled_and_enrollment_writes_nothing()
     {
-        await using var scope = await RegistrationTestScope.CreateAsync(fixture, initializeQuota: false, probeRegistrationStore: false);
+        await using var scope = await RegistrationTestScope.CreateAsync(fixture, initializeQuota: false, probeRegistrationStore: false,
+            overrides: new Dictionary<string, string?> { ["RescuerEnrollment:Enabled"] = "false" });
         using var setup = new RequestBudget(15000, default);
         await WarmRedisAsync(scope, setup);
         var member = await SeedAsync(scope, "enroll-disabled@uttt.edu.mx", setup);
@@ -44,6 +48,194 @@ public sealed class RescuerEnrollmentIntegrationTests(AuthenticationDependencies
         var names = await collections.ToListAsync(setup.Token);
         Assert.DoesNotContain(MongoRescuerEligibilityStore.Grants, names);
         Assert.DoesNotContain(MongoRescuerEligibilityStore.Events, names);
+    }
+
+    private static readonly IReadOnlyDictionary<string, string?> Academic = new Dictionary<string, string?>
+    {
+        ["RescuerEnrollment:Enabled"] = "true",
+        ["RescuerEnrollment:RulesVersion"] = "academic-v1",
+        ["RescuerEnrollment:PolicyVersion"] = "academic-policy-v1",
+        ["RescuerEnrollment:MaxAttempts"] = "10",
+        ["RescuerEnrollment:WindowMinutes"] = "10",
+        // Local Testcontainers only: bound cold connects and the startup DDL separately
+        // from the shared fixture's short Auth regression timings.
+        ["MongoDb:OperationTimeoutMilliseconds"] = "2000",
+        ["MongoDb:ConnectionTimeoutMilliseconds"] = "2000",
+        ["Redis:OperationTimeoutMilliseconds"] = "1000",
+        ["Redis:ConnectionTimeoutMilliseconds"] = "1000",
+        ["Authentication:LoginBudgetMilliseconds"] = "3000",
+        ["Authentication:LogoutBudgetMilliseconds"] = "3000"
+    };
+
+    [Fact]
+    public async Task Registration_phone_is_profile_only_and_satisfies_academic_enrollment_without_patch()
+    {
+        await using var scope = await RegistrationTestScope.CreateAsync(fixture, overrides: Academic, probeRegistrationStore: false);
+        const string email = "registered-rescuer@uttt.edu.mx";
+        const string password = "synthetic-secret";
+        const string phone = "+525512345678";
+        using var register = await scope.Client.PostAsync("/api/v1/auth/register", Json(new { fullName = "Synthetic", email, password, phone }));
+        using var registration = await JsonAsync(register, 201);
+        var id = registration.RootElement.GetProperty("id").GetGuid();
+        Assert.False(registration.RootElement.TryGetProperty("phone", out _));
+
+        var account = await scope.Documents.Find(Filter(id)).SingleAsync();
+        Assert.False(account.Contains("phone"));
+        var saved = await scope.Database.GetCollection<BsonDocument>(MongoUserProfileStore.CollectionName).Find(Filter(id)).SingleAsync();
+        Assert.Equal(new[] { "_id", "phone" }, saved.Names.Order());
+        Assert.Equal(phone, saved["phone"].AsString);
+
+        using var login = await scope.Client.PostAsync("/api/v1/auth/login", Json(new { email, password }));
+        using var authenticated = await JsonAsync(login, 200);
+        var token = authenticated.RootElement.GetProperty("accessToken").GetString()!;
+        using (var me = await SendAsync(scope, token, HttpMethod.Get, Users))
+        using (var profile = await JsonAsync(me, 200))
+        {
+            Assert.Equal(id, profile.RootElement.GetProperty("id").GetGuid());
+            Assert.Equal(phone, profile.RootElement.GetProperty("phone").GetString());
+            Assert.Equal("Solicitante", profile.RootElement.GetProperty("activeRole").GetString());
+            Assert.False(profile.RootElement.GetProperty("rescuerEnabled").GetBoolean());
+        }
+
+        using var request = await SendAsync(scope, token, HttpMethod.Post, Enrollment,
+            payload: """{"acceptedRules":true,"rulesVersion":"academic-v1"}""");
+        using var enrolled = await JsonAsync(request, 200);
+        Assert.True(enrolled.RootElement.GetProperty("rescuerEnabled").GetBoolean());
+
+        static StringContent Json(object value) => new(JsonSerializer.Serialize(value), Encoding.UTF8, "application/json");
+    }
+
+    [Fact]
+    public async Task Configured_academic_hosts_enroll_once_and_enable_delivery_without_granting_from_mode()
+    {
+        await using var scope = await RegistrationTestScope.CreateAsync(fixture, initializeQuota: false, overrides: Academic, probeRegistrationStore: false);
+        var peer = scope.AddHost(Academic);
+        using var setup = new RequestBudget(15000, default);
+        await WarmRedisAsync(scope, setup);
+        await WarmRedisAsync(scope.GetHostServices(1), setup);
+        var rescuer = await SeedAsync(scope, "academic-rescuer@uttt.edu.mx", setup);
+        var owner = await SeedAsync(scope, "academic-owner@uttt.edu.mx", setup);
+        var otherDomain = await SeedAsync(scope, "academic-other@example.invalid", setup);
+        const string consent = """{"acceptedRules":true,"rulesVersion":"academic-v1"}""";
+
+        Assert.Same(scope.Services.GetRequiredService<MongoRescuerEligibilityStore>(),
+            scope.Services.GetRequiredService<IRescuerEnrollmentStore>());
+        Assert.IsType<MongoRescuerEligibility>(scope.Services.GetRequiredService<IRescuerEligibility>());
+        using (var initial = await SendAsync(scope, rescuer.Token, HttpMethod.Get, Users + "/rescuer-status"))
+        using (var body = await JsonAsync(initial, 200)) Assert.False(body.RootElement.GetProperty("rescuerEnabled").GetBoolean());
+        using (var mode = await SendAsync(scope, rescuer.Token, HttpMethod.Put, Users + "/active-role", payload: """{"activeRole":"Rescatista"}"""))
+        using (var body = await JsonAsync(mode, 200)) Assert.False(body.RootElement.GetProperty("rescuerEnabled").GetBoolean());
+
+        var order = await CreateOrder(owner.Token);
+        var ownOrder = await CreateOrder(rescuer.Token);
+        await Reject(rescuer.Token, HttpMethod.Post, order + "/accept", null, 403, "forbidden");
+        await Reject(rescuer.Token, HttpMethod.Patch, Users, """{"rescuerEnabled":true}""", 400, "validation_failed");
+        await Reject(rescuer.Token, HttpMethod.Post, Enrollment, consent.Replace("true", "false"), 400, "validation_failed");
+        await Reject(rescuer.Token, HttpMethod.Post, Enrollment, consent.Insert(1, "\"userId\":null,"), 400, "validation_failed");
+        await Reject(rescuer.Token, HttpMethod.Post, Enrollment, consent.Replace("academic-v1", "wrong-version"), 409, "rescuer_rules_version_conflict");
+        await Reject(rescuer.Token, HttpMethod.Post, Enrollment, consent, 409, "rescuer_phone_required");
+        await Reject(otherDomain.Token, HttpMethod.Post, Enrollment, consent, 403, "forbidden");
+        await SetPhoneAsync(scope, rescuer.Token);
+
+        using (var enrolled = await SendAsync(scope, rescuer.Token, HttpMethod.Post, Enrollment, payload: consent))
+        using (var body = await JsonAsync(enrolled, 200)) AssertEnabled(body);
+        using (var status = await OnPeer(HttpMethod.Get, Users + "/rescuer-status"))
+        using (var body = await JsonAsync(status, 200)) AssertEnabled(body);
+        using (var replay = await OnPeer(HttpMethod.Post, Enrollment, consent))
+        using (var body = await JsonAsync(replay, 200)) AssertEnabled(body);
+
+        using var dbBudget = new RequestBudget(5000, default);
+        var grants = scope.Database.GetCollection<BsonDocument>(MongoRescuerEligibilityStore.Grants);
+        var events = scope.Database.GetCollection<BsonDocument>(MongoRescuerEligibilityStore.Events);
+        Assert.Equal(1, await grants.CountDocumentsAsync(Filter(rescuer.Id), cancellationToken: dbBudget.Token));
+        var audit = Assert.Single(await events.Find(new BsonDocument("userId", Uuid(rescuer.Id))).ToListAsync(dbBudget.Token));
+        Assert.Equal("academic-v1", audit["rulesVersion"].AsString);
+        Assert.Equal("academic-policy-v1", audit["policyVersion"].AsString);
+
+        await Reject(rescuer.Token, HttpMethod.Post, ownOrder + "/accept", null, 403, "forbidden");
+        foreach (var (action, state) in new[] { ("accept", "Aceptado"), ("start-delivery", "En camino"),
+                     ("arrive", "Llegué"), ("request-completion", "Esperando confirmación") })
+        {
+            using var response = await OnPeer(HttpMethod.Post, order + "/" + action);
+            using var body = await JsonAsync(response, 200);
+            Assert.Equal(state, body.RootElement.GetProperty("status").GetString());
+        }
+        using (var completed = await SendAsync(scope, owner.Token, HttpMethod.Post, order + "/confirm-completion"))
+        using (var body = await JsonAsync(completed, 200)) Assert.Equal("Completado", body.RootElement.GetProperty("status").GetString());
+        using (var rated = await SendAsync(scope, owner.Token, HttpMethod.Post, order + "/rating", payload: """{"score":5}"""))
+        using (var body = await JsonAsync(rated, 201)) Assert.Equal(5, body.RootElement.GetProperty("score").GetInt32());
+
+        async Task<string> CreateOrder(string token)
+        {
+            using var response = await SendAsync(scope, token, HttpMethod.Post, Root, Guid.NewGuid(), Payload);
+            using var body = await JsonAsync(response, 201);
+            return $"{Root}/{body.RootElement.GetProperty("id").GetGuid():D}";
+        }
+        async Task Reject(string token, HttpMethod method, string path, string? payload, int status, string code)
+        {
+            using var response = await SendAsync(scope, token, method, path, payload: payload);
+            await scope.AssertProblemAsync(response, status, code);
+        }
+        async Task<HttpResponseMessage> OnPeer(HttpMethod method, string path, string? payload = null)
+        {
+            using var request = new HttpRequestMessage(method, path);
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", rescuer.Token);
+            if (payload is not null) request.Content = new StringContent(payload, Encoding.UTF8, "application/json");
+            return await peer.SendAsync(request);
+        }
+        static void AssertEnabled(JsonDocument body)
+        {
+            Assert.True(body.RootElement.GetProperty("rescuerEnabled").GetBoolean());
+            Assert.Equal(JsonValueKind.Null, body.RootElement.GetProperty("rescuerLevel").ValueKind);
+        }
+    }
+
+    [Fact]
+    public async Task Academic_quota_is_atomic_expiring_and_fail_closed_on_invalid_redis_state()
+    {
+        await using var scope = await RegistrationTestScope.CreateAsync(fixture, initializeQuota: false, overrides: Academic, probeRegistrationStore: false);
+        _ = scope.AddHost(Academic);
+        using var setup = new RequestBudget(10000, default);
+        await WarmRedisAsync(scope, setup);
+        var peer = scope.GetHostServices(1);
+        await WarmRedisAsync(peer, setup);
+        var quota = scope.Services.GetRequiredService<IRescuerEnrollmentQuota>();
+        var other = peer.GetRequiredService<IRescuerEnrollmentQuota>();
+        Assert.NotSame(quota, other);
+        var id = Guid.NewGuid();
+        var multiplexer = await scope.Services.GetRequiredService<RedisConnections>().GetMultiplexerAsync(setup.Token);
+        var db = multiplexer.GetDatabase();
+        var prefix = $"enver:{{{fixture.EnvironmentName.ToLowerInvariant()}:rescuer-enrollment}}:bucket:";
+        var server = multiplexer.GetServer(Assert.Single(multiplexer.GetEndPoints()));
+        var before = server.Keys(db.Database, prefix + "*").ToHashSet();
+        var charges = await Task.WhenAll(Enumerable.Range(0, 20).Select(i => Charge(i % 2 == 0 ? quota : other)));
+        Assert.Equal(10, charges.Count(r => r.Status == EnrollmentQuotaStatus.Allowed));
+        Assert.Equal(10, charges.Count(r => r is { Status: EnrollmentQuotaStatus.Limited, RetryAfter.Ticks: > 0 }));
+        var key = Assert.Single(server.Keys(db.Database, prefix + "*"), k => !before.Contains(k));
+        Assert.DoesNotContain(id.ToString("N"), key.ToString(), StringComparison.OrdinalIgnoreCase);
+        Assert.Equal("10", (string?)await db.StringGetAsync(key));
+        Assert.InRange((await db.KeyTimeToLiveAsync(key))!.Value, TimeSpan.FromMinutes(9), TimeSpan.FromMinutes(10));
+
+        Assert.True(await db.KeyExpireAsync(key, TimeSpan.FromMilliseconds(100)));
+        using (var expiration = new CancellationTokenSource(TimeSpan.FromSeconds(5)))
+            while (await db.KeyExistsAsync(key).WaitAsync(expiration.Token)) await Task.Delay(20, expiration.Token);
+        Assert.Equal(EnrollmentQuotaStatus.Allowed, (await Charge(other)).Status);
+
+        // Missing TTL or a command failure cannot turn a corrupt/test counter into a fresh allowance.
+        await db.StringSetAsync(key, "10");
+        Assert.Equal(EnrollmentQuotaStatus.Unavailable, (await Charge(quota)).Status);
+        await db.KeyDeleteAsync(key);
+        await peer.GetRequiredService<RedisConnections>().DisposeAsync();
+        Assert.Equal(EnrollmentQuotaStatus.Unavailable, (await Charge(other)).Status);
+        await db.HashSetAsync(key, "unexpected", "type");
+        Assert.Equal(EnrollmentQuotaStatus.Unavailable, (await Charge(quota)).Status);
+        await db.KeyDeleteAsync(key);
+
+        async Task<EnrollmentQuotaResult> Charge(IRescuerEnrollmentQuota instance)
+        {
+            using var charge = new RequestBudget(5000, default);
+            return await instance.ConsumeAsync(id, charge);
+        }
     }
 
     [Theory]
@@ -481,9 +673,11 @@ public sealed class RescuerEnrollmentIntegrationTests(AuthenticationDependencies
     private static BsonBinaryData Uuid(Guid id) => new(id, GuidRepresentation.Standard);
     private static BsonDocument Filter(Guid id) => new("_id", Uuid(id));
 
-    private static async Task WarmRedisAsync(RegistrationTestScope scope, RequestBudget setup)
+    private static Task WarmRedisAsync(RegistrationTestScope scope, RequestBudget setup) => WarmRedisAsync(scope.Services, setup);
+
+    private static async Task WarmRedisAsync(IServiceProvider services, RequestBudget setup)
     {
-        var redis = await scope.Services.GetRequiredService<RedisConnections>().GetMultiplexerAsync(setup.Token);
+        var redis = await services.GetRequiredService<RedisConnections>().GetMultiplexerAsync(setup.Token);
         await redis.GetDatabase().PingAsync().WaitAsync(setup.Token);
     }
 

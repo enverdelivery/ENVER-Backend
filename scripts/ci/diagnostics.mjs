@@ -64,8 +64,59 @@ function approvedArguments(tool, args) {
   return true;
 }
 
+const dockerBuildPrefix = ['buildx', 'build', '--platform', 'linux/amd64', '--provenance=false', '--sbom=false', '--file', 'Enver.API/Dockerfile', '--tag'];
+function isCiDockerBuild(args) {
+  return args.length === 13 && dockerBuildPrefix.every((arg, i) => args[i] === arg) &&
+    /^sha-[a-f0-9]{40}$/.test(args[9]) && args[10] === '--output' &&
+    /^type=oci,dest=[\w .:/\\-]+[\\/]image[\\/]image\.tar$/.test(args[11]) && args[12] === '.';
+}
+
+function dockerBuildDiagnostic(result, env) {
+  const stepPattern = /^(?:(#\d+)\s+|>\s*)\[((?:base|build|publish|final) \d{1,3}\/\d{1,3})\]\s+(RUN|COPY)\b/;
+  const relevant = /^(?:ERROR\b|failed to (?:solve|build)\b|[EW]:|Could not connect\b|Unable to\b)|\b(?:NU|MSB|NETSDK)\d{4}\b/i;
+  const steps = new Map();
+  let failedStep, dockerfileLine;
+  function excerpt(value) {
+    // Docker can echo shell commands, build arguments, registry URLs, and secrets.
+    const clean = redact(value, env)
+      .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g, '[REDACTED_PRIVATE_KEY]')
+      .replace(/\b(?:mongodb(?:\+srv)?|rediss?|postgres(?:ql)?|mysql|amqps?):\/\/[^\s<>"']*/gi, '[REDACTED_CONNECTION_URI]')
+      .replace(/\b[\w.-]*(?:token|secret|passw(?:or)?d|credential|signature|connection[-_]?string|api[-_]?key|access[-_]?key|private[-_]?key)[\w.-]*["']?\s*[:=]\s*[^\r\n]*/gi, '[REDACTED_SECRET_ASSIGNMENT]')
+      .replace(/--(?:build-arg|secret|password|token|credentials?)(?:=|[ \t]+)[^\r\n]*/gi, '[REDACTED_OPTION]');
+    const lines = [];
+    for (const raw of clean.split(/\r\n|\r|\n/)) {
+      const line = raw.trim();
+      const step = stepPattern.exec(line);
+      if (step) {
+        const label = `[${step[2]}] ${step[3]}`;
+        if (step[1]) steps.set(step[1], label);
+        else failedStep = label;
+        continue; // Do not retain the RUN command or COPY operands.
+      }
+      const location = /^(?:Enver\.API\/)?Dockerfile:(\d{1,6})$/.exec(line);
+      if (location) { dockerfileLine = Number(location[1]); continue; }
+      const failure = /^(#\d+)\s+ERROR\b/.exec(line);
+      if (failure && steps.has(failure[1])) failedStep = steps.get(failure[1]);
+      const message = line.replace(/^#\d+\s+(?:\d+(?:\.\d+)?\s+)?/, '');
+      if (relevant.test(message) && !/^\d+\s*\|/.test(message)) {
+        const command = /\bprocess\s+["']|\b(?:RUN|COPY)\s+/.exec(message);
+        const exit = /\bexit code: \d{1,3}$/.exec(message)?.[0];
+        const safe = command ? message.slice(0, command.index) + '[COMMAND OMITTED]' + (exit ? `; ${exit}` : '') : message;
+        lines.push(safe.length > 512 ? safe.slice(0, 509) + '...' : safe);
+        if (lines.length > 24) lines.shift();
+      }
+    }
+    while (Buffer.byteLength(JSON.stringify(lines.join('\n'))) > 3072) lines.shift();
+    return lines.join('\n');
+  }
+  const stdout = excerpt(result.stdout), stderr = excerpt(result.stderr);
+  return {tool: 'docker', operation: 'build', exitCode: result.status, processError: result.error?.code || null,
+    dockerfileLine, failedStep, stderr, stdout};
+}
+
 export function commandDiagnostic(executable, args, result, env = process.env) {
   const tool = path.basename(executable).replace(/\.exe$/i, '').toLowerCase();
+  if (tool === 'docker') return isCiDockerBuild(args) && (result.status !== 0 || result.error) ? dockerBuildDiagnostic(result, env) : null;
   const operation = tool === 'dotnet' ? args[0] : tool === 'node' ? args[0] : args.find(a => a === 'validate');
   if (!(tool === 'dotnet' && ['restore', 'build', 'test'].includes(operation) || tool === 'terraform' && operation === 'validate' || tool === 'node' && approvedArguments(tool, args))) return null;
   if (result.status === 0 && !result.error) return null;

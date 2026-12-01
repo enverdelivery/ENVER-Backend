@@ -19,7 +19,7 @@ public sealed class MongoRescuerEligibilityStore(IMongoDatabase database, MongoD
         .WithReadPreference(ReadPreference.Primary).WithReadConcern(ReadConcern.Linearizable).WithWriteConcern(Durable);
     private volatile bool prepared;
 
-    // Explicit setup only in the isolated host. Neither the store nor this DDL is registered by default.
+    // Explicit setup for opt-in enrollment; the default composition does not run this DDL.
     public async Task PrepareAsync(RequestBudget budget)
     {
         using var phase = budget.BeginDependency(options.OperationTimeoutMilliseconds);

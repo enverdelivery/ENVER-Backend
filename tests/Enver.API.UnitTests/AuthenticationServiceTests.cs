@@ -95,10 +95,49 @@ public sealed class AuthenticationServiceTests
         Assert.Equal(new[] { "admission", "quota" }, s.Calls); Assert.Empty(s.Written);
     }
 
-    private sealed class Scenario : IRegisterAdmission, IRegisterQuota, IUserStore, IAuthenticationEvents, IPasswordHasher<User>, ILogoutControls, ITokenRevocationStore
+    [Theory]
+    [InlineData("5512345678")]
+    [InlineData("+52 5512345678")]
+    [InlineData("+52-5512345678")]
+    [InlineData("+")]
+    [InlineData("+012345")]
+    [InlineData("+5١2")]
+    public async Task Invalid_phone_is_rejected_after_quota_and_before_hash_or_store(string phone)
+    {
+        var s = new Scenario();
+        var result = await s.Send(new("Synthetic", "a@uttt.edu.mx", "synthetic-secret", phone: phone));
+        Assert.Equal(RegistrationStatus.ValidationFailed, result.Status);
+        Assert.Equal(AuthenticationValidationField.Phone, Assert.Single(result.InvalidFields));
+        Assert.Equal(new[] { "admission", "quota" }, s.Calls);
+        Assert.Empty(s.Written);
+    }
+
+    [Theory]
+    [InlineData(UserInsertStatus.Confirmed, true, RegistrationStatus.Confirmed, true)]
+    [InlineData(UserInsertStatus.Confirmed, false, RegistrationStatus.Unavailable, true)]
+    [InlineData(UserInsertStatus.Conflict, true, RegistrationStatus.Conflict, false)]
+    [InlineData(UserInsertStatus.Uncertain, true, RegistrationStatus.Unavailable, false)]
+    public async Task Phone_is_initialized_only_for_confirmed_new_account_and_required_for_201(UserInsertStatus insert,
+        bool phoneConfirmed, RegistrationStatus expected, bool profileCalled)
+    {
+        var s = new Scenario { InsertStatus = insert, ConfirmPhone = phoneConfirmed };
+        const string phone = "+525512345678";
+        var result = await s.Send(new("Synthetic", "a@uttt.edu.mx", "synthetic-secret", phone: phone));
+        Assert.Equal(expected, result.Status);
+        Assert.Equal(expected == RegistrationStatus.Confirmed, result.Identity is not null);
+        if (profileCalled) Assert.Equal((Assert.Single(s.Written).Id, phone), Assert.Single(s.PhoneWrites));
+        else Assert.Empty(s.PhoneWrites);
+        Assert.Equal(profileCalled ? new[] { "admission", "quota", "hash", "insert", "profile" }
+            : new[] { "admission", "quota", "hash", "insert" }, s.Calls);
+    }
+
+    private sealed class Scenario : IRegisterAdmission, IRegisterQuota, IUserStore, IAuthenticationEvents, IPasswordHasher<User>,
+        ILogoutControls, ITokenRevocationStore, IRegistrationPhoneStore
     {
         public List<string> Calls { get; } = [];
         public List<User> Written { get; } = [];
+        public List<(Guid, string)> PhoneWrites { get; } = [];
+        public bool ConfirmPhone = true;
         public bool Ready = true;
         public AuthenticationQuotaStoreStatus QuotaStatus = AuthenticationQuotaStoreStatus.Admitted;
         public UserInsertStatus InsertStatus = UserInsertStatus.Confirmed;
@@ -111,7 +150,7 @@ public sealed class AuthenticationServiceTests
             var options = Options.Create(policy);
             Gate = new(options);
             Service = new(this, this, new(options), new(new(options), new(options), options),
-                new PasswordService(this, new(options), new(this), Gate), this, this, this, this, null!, null!);
+                 new PasswordService(this, new(options), new(this), Gate), this, this, this, this, null!, null!, this);
         }
         public async Task<RegistrationResult> Send(RegisterInput input)
         {
@@ -126,6 +165,8 @@ public sealed class AuthenticationServiceTests
         public PasswordVerificationResult VerifyHashedPassword(User user, string hash, string provided) => throw new NotSupportedException();
         public ValueTask<UserInsertResult> InsertAsync(User user, RequestBudget budget)
         { Calls.Add("insert"); Written.Add(user); return ValueTask.FromResult(new UserInsertResult(InsertStatus)); }
+        public Task<bool> InitializePhoneAsync(Guid accountId, string phone, RequestBudget budget)
+        { Calls.Add("profile"); PhoneWrites.Add((accountId, phone)); return Task.FromResult(ConfirmPhone); }
         public ValueTask<UserReadResult> FindByNormalizedEmailAsync(string email, RequestBudget budget) => throw new InvalidOperationException("Read-before-write forbidden.");
         public ValueTask<UserReadResult> FindByIdAsync(Guid id, RequestBudget budget) => throw new InvalidOperationException("Read-before-write forbidden.");
         public ValueTask<UserCredentialUpdateResult> CompareExchangePasswordHashAsync(Guid id, string expected, UserStatus status, string next, DateTime at, RequestBudget budget) => throw new InvalidOperationException("CAS forbidden.");

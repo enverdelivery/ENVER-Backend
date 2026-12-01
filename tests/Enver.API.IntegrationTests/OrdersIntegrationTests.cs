@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using Enver.API.Features.Authentication.Application.Ports;
 using Enver.API.Features.Authentication.Core;
+using Enver.API.Features.Media;
 using Enver.API.Features.Orders.Application;
 using Enver.API.Features.Orders.Core;
 using Enver.API.Features.Users.Application;
@@ -27,6 +28,63 @@ public sealed class OrdersIntegrationTests(AuthenticationDependenciesFixture fix
         """;
 
     [Fact]
+    public async Task Media_attachment_round_trips_through_real_mongo_and_unique_media_index()
+    {
+        var storage = new MongoMediaFixture();
+        await using var scope = await RegistrationTestScope.CreateAsync(fixture, initializeQuota: false, probeRegistrationStore: false,
+            configureServices: services =>
+            {
+                services.AddSingleton<IOrderMediaStorage>(storage);
+                services.AddSingleton<IMediaUploadSigner>(storage);
+                services.PostConfigure<MediaOptions>(o => { o.MaxReservationsPerWindow = 10; o.ReservationWindowMinutes = 10; });
+            });
+        using var setup = new RequestBudget(15000, default);
+        var redis = await scope.Services.GetRequiredService<RedisConnections>().GetMultiplexerAsync(setup.Token);
+        await redis.GetDatabase().PingAsync().WaitAsync(setup.Token);
+        var owner = await SeedAsync(scope, "mongo-media-owner@uttt.edu.mx", setup);
+        using var presigned = await SendAsync(scope, owner.Token, HttpMethod.Post, "/api/v1/media/presign", payload: """{"fileName":"foto.png","contentType":"image/png"}""");
+        using var reservation = await JsonAsync(presigned, 201);
+        var mediaId = reservation.RootElement.GetProperty("mediaId").GetGuid();
+        storage.UploadedKey = reservation.RootElement.GetProperty("uploadFields").GetProperty("key").GetString();
+        var key = Guid.NewGuid();
+        var payload = Payload.Replace("\"mediaId\":null", $"\"mediaId\":\"{mediaId:D}\"", StringComparison.Ordinal);
+        using var created = await SendAsync(scope, owner.Token, HttpMethod.Post, Root, key, payload);
+        using var body = await JsonAsync(created, 201);
+        var orderId = body.RootElement.GetProperty("id").GetGuid();
+        var rows = scope.Database.GetCollection<BsonDocument>(MongoOrderStore.CollectionName);
+        var persisted = await rows.Find(new BsonDocument("_id", new BsonBinaryData(orderId, GuidRepresentation.Standard))).SingleAsync();
+        Assert.Equal(mediaId, persisted["mediaId"].AsBsonBinaryData.ToGuid());
+        Assert.False(persisted.Contains("imageUrl"));
+        using var replay = await SendAsync(scope, owner.Token, HttpMethod.Post, Root, key, payload);
+        using var repeated = await JsonAsync(replay, 200);
+        Assert.Equal(orderId, repeated.RootElement.GetProperty("id").GetGuid());
+        Assert.Equal(1, storage.Promotions);
+
+        // The database remains the final authority on uniqueness even if a caller bypasses promotion in a test.
+        var store = scope.Services.GetRequiredService<IOrderStore>();
+        var original = (await store.FindCreationAsync(owner.Id, key, setup)).Value!;
+        var duplicate = original with { Order = original.Order with { Id = Guid.NewGuid() }, IdempotencyKey = Guid.NewGuid() };
+        Assert.Equal(OrderStoreStatus.Duplicate, (await store.InsertAsync(duplicate, setup)).Status);
+    }
+
+    private sealed class MongoMediaFixture : IMediaUploadSigner, IOrderMediaStorage
+    {
+        public string? UploadedKey;
+        public int Promotions;
+        private string? target;
+        private MediaObject? copy;
+        public Task<SignedMediaUpload?> SignAsync(MediaReservation reservation, CancellationToken token) => Task.FromResult<SignedMediaUpload?>(
+            new("https://media.invalid", new Dictionary<string, string> { ["key"] = reservation.ObjectKey }));
+        public Task<(MediaLookup, MediaObject?)> HeadAsync(string key, CancellationToken token) => Task.FromResult(key == UploadedKey
+            ? (MediaLookup.Found, (MediaObject?)new MediaObject("image/png", 20, "etag", null, null)) : key == target
+            ? (MediaLookup.Found, copy) : (MediaLookup.Missing, null));
+        public Task CopyIfAbsentAsync(string source, string destination, MediaObject verified, string attachment, CancellationToken token)
+        { Assert.Equal(UploadedKey, source); target = destination; copy = verified with { Attachment = attachment }; Promotions++; return Task.CompletedTask; }
+        public Task<IReadOnlyDictionary<string, string>?> SignReadsAsync(IReadOnlyList<string> keys, CancellationToken token) =>
+            Task.FromResult<IReadOnlyDictionary<string, string>?>(keys.ToDictionary(k => k, k => $"https://media.invalid/{k}?signed=true"));
+    }
+
+    [Fact]
     public Task Http_contract_persists_orders_and_enforces_visibility_idempotency_and_cancellation() => Mongo024IntegrationScope.SafelyAsync(async () =>
     {
         await using var scope = await RegistrationTestScope.CreateAsync(fixture, initializeQuota: false, probeRegistrationStore: false);
@@ -42,9 +100,9 @@ public sealed class OrdersIntegrationTests(AuthenticationDependenciesFixture fix
 
         using (var invalid = await SendAsync(scope, first.Token, HttpMethod.Post, Root, key, Payload.Insert(1, "\"ownerId\":\"other\",")))
             await scope.AssertProblemAsync(invalid, 400, "validation_failed");
-        using (var unavailable = await SendAsync(scope, first.Token, HttpMethod.Post, Root, key,
+        using (var missing = await SendAsync(scope, first.Token, HttpMethod.Post, Root, key,
             Payload.Replace("\"mediaId\":null", $"\"mediaId\":\"{Guid.NewGuid():D}\"", StringComparison.Ordinal)))
-            await scope.AssertProblemAsync(unavailable, 503, "temporarily_unavailable");
+            await scope.AssertProblemAsync(missing, 404, "not_found");
 
         using var created = await SendAsync(scope, first.Token, HttpMethod.Post, Root, key, Payload);
         using var creation = await JsonAsync(created, 201);
@@ -181,7 +239,8 @@ public sealed class OrdersIntegrationTests(AuthenticationDependenciesFixture fix
         // Simular ACK perdido al llamar al servicio: Mongo sí confirmó el primer insert.
         var uncertain = new LoseFirstInsertAck(a);
         var account = Mongo024IntegrationScope.User();
-        var service = new OrderService(scope.Store, new MongoUserProfileStore(scope.Database, scope.Options), uncertain, TimeProvider.System);
+        var service = new OrderService(scope.Store, new MongoUserProfileStore(scope.Database, scope.Options), uncertain, TimeProvider.System,
+            new OrderMediaService(new MongoMediaReservationStore(scope.Database, scope.Options), new MongoMediaFixture(), TimeProvider.System));
         var key = Guid.NewGuid();
         using var retryBudget = new RequestBudget(10000, default);
         Assert.Equal(OrderOutcome.Unavailable, (await service.CreateAsync(account, key, order.Draft, retryBudget)).Outcome);

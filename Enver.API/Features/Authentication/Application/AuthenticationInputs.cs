@@ -17,12 +17,15 @@ public sealed class LoginInput(string? email, string? password, bool readableBod
 }
 
 /// <summary>Datos efímeros. Nunca registrar/serializar como evento, ni conservar después de la operación.</summary>
-public sealed class RegisterInput(string? fullName, string? email, string? password, bool readableBody = true)
+public sealed class RegisterInput(string? fullName, string? email, string? password, bool readableBody = true,
+    string? phone = null, bool invalidPhoneType = false)
 {
     public string? FullName { get; } = fullName;
     public string? Email { get; } = email;
     public string? Password { get; } = password;
     public bool ReadableBody { get; } = readableBody;
+    public string? Phone { get; } = phone;
+    public bool InvalidPhoneType { get; } = invalidPhoneType;
     public override string ToString() => nameof(RegisterInput);
 }
 

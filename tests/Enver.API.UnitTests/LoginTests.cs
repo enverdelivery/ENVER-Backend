@@ -100,7 +100,7 @@ public sealed class LoginTests
         public int Writes;
         public AuthenticationService Service
         {
-            get { var o = Options.Create(PasswordPolicyTests.PolicyOptions()); return new(null!, null!, new(o), new(new(o), new(o), o), Passwords, this, this, null!, null!, this, this); }
+            get { var o = Options.Create(PasswordPolicyTests.PolicyOptions()); return new(null!, null!, new(o), new(new(o), new(o), o), Passwords, this, this, null!, null!, this, this, null!); }
         }
         public ValueTask<AccessTokenIssueResult?> IssueAsync(Guid subject, RequestBudget budget) => ValueTask.FromResult<AccessTokenIssueResult?>(RealIssuer().Issue(subject));
         public ValueTask<AuthenticationSecurityDecision> CheckAsync(RequestBudget budget) { Calls.Add("admission"); return ValueTask.FromResult(new AuthenticationSecurityDecision(Admission)); }
