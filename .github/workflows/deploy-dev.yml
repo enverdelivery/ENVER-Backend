@@ -8,10 +8,19 @@ on:
         options: [development]
         default: development
         required: true
-      run_smoke_tests:
-        description: Smoke no destructivo (sin alta de cuentas; health siempre obligatorio)
-        type: boolean
-        default: true
+      target_host:
+        description: Exact single DEV host for this run
+        type: choice
+        options: [A, B]
+        required: true
+      host_a_pass_run:
+        description: Successful sealed Host A run ID (B only)
+        type: string
+        required: false
+      host_a_pass_artifact_sha256:
+        description: Sealed Host A summary artifact SHA-256 (B only)
+        type: string
+        required: false
 permissions:
   contents: read
   actions: read
@@ -24,180 +33,50 @@ defaults:
 env:
   GH_TOKEN: ${{ github.token }}
   ENVER_ENVIRONMENT: ${{ inputs.environment }}
-  ENVER_SMOKE: ${{ inputs.run_smoke_tests }}
+  ENVER_TARGET_HOST: ${{ inputs.target_host }}
+  ENVER_HOST_A_PASS_RUN: ${{ inputs.host_a_pass_run }}
+  ENVER_HOST_A_PASS_ARTIFACT_SHA256: ${{ inputs.host_a_pass_artifact_sha256 }}
   ENVER_DEPLOY_ENABLED: ${{ vars.ENVER_DEPLOY_ENABLED }}
   ENVER_DEPLOY_ROLE: arn:aws:iam::926925605666:role/enver-github-deploy-dev
   ENVER_DEPLOY_ACTORS: ${{ vars.ENVER_DEPLOY_ACTORS }}
   AWS_EC2_METADATA_DISABLED: 'true'
 jobs:
-  validate_dispatch:
-    name: Validate Dispatch
+  selected_host:
+    name: Same-run selected DEV host transaction
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 85
     environment: development
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/deploy-phase
-        with:
-          phase: validate
-  resolve_candidate:
-    name: Resolve Approved Candidate
-    needs: validate_dispatch
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    environment: development
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: ./.github/actions/deploy-phase
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
-          phase: resolve
-  aws_preflight:
-    name: AWS Preflight / Revalidate
-    needs: resolve_candidate
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    environment: development
-    permissions:
-      contents: read
-      actions: read
-      id-token: write
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+          node-version: '24'
+      - name: Check reviewed same-run authority before OIDC
+        run: node scripts/deploy/deploy.mjs validate
+      - name: Anchor the same-run OIDC session budget
+        run: node -e 'require("node:fs").appendFileSync(process.env.GITHUB_ENV, "ENVER_OIDC_NOT_BEFORE_MS=" + Date.now() + "\n")'
+      - uses: aws-actions/configure-aws-credentials@b47578312673ae6fa5b5096b330d9fbac3d116df
         with:
-          persist-credentials: false
-      - uses: ./.github/actions/deploy-phase
+          role-to-assume: ${{ env.ENVER_DEPLOY_ROLE }}
+          aws-region: us-east-1
+          allowed-account-ids: '926925605666'
+          role-duration-seconds: 3600
+          unset-current-credentials: true
+          retry-max-attempts: 1
+      - name: Snapshot, deploy, verify, then finalize or restore
+        timeout-minutes: 52 # Ceiling only; the controller stops AWS calls by T+2920s.
+        run: node scripts/deploy/deploy.mjs same_run
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
         with:
-          phase: preflight
-          aws: 'true'
-  deploy_a:
-    name: Deploy EC2 A
-    needs: aws_preflight
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    environment: development
-    permissions:
-      contents: read
-      actions: read
-      id-token: write
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/deploy-phase
-        with:
-          phase: deploy_a
-          aws: 'true'
-  ready_a:
-    name: A Readiness + Target Healthy
-    needs: deploy_a
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    environment: development
-    permissions:
-      contents: read
-      actions: read
-      id-token: write
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/deploy-phase
-        with:
-          phase: ready_a
-          aws: 'true'
-  deploy_b:
-    name: Deploy EC2 B
-    needs: ready_a
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    environment: development
-    permissions:
-      contents: read
-      actions: read
-      id-token: write
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/deploy-phase
-        with:
-          phase: deploy_b
-          aws: 'true'
-  ready_b:
-    name: B Readiness + Target Healthy
-    needs: deploy_b
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    environment: development
-    permissions:
-      contents: read
-      actions: read
-      id-token: write
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/deploy-phase
-        with:
-          phase: ready_b
-          aws: 'true'
-  post_deploy:
-    name: HTTPS Health + Optional Smoke
-    needs: ready_b
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    environment: development
-    permissions:
-      contents: read
-      actions: read
-      id-token: write
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/deploy-phase
-        with:
-          phase: post
-          aws: 'true'
-  compensate:
-    name: Compensating Rollback (B then A)
-    if: always() && !cancelled() && (needs.deploy_a.result == 'failure' || needs.ready_a.result == 'failure' || needs.deploy_b.result == 'failure' || needs.ready_b.result == 'failure' || needs.post_deploy.result == 'failure')
-    needs: [aws_preflight, deploy_a, ready_a, deploy_b, ready_b, post_deploy]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    environment: development
-    permissions:
-      contents: read
-      actions: read
-      id-token: write
-    env:
-      NEEDS_JSON: ${{ toJSON(needs) }}
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/deploy-phase
-        with:
-          phase: compensate
-          aws: 'true'
-  deployment_summary:
-    name: Deployment Summary
-    if: always()
-    needs: [validate_dispatch, resolve_candidate, aws_preflight, deploy_a, ready_a, deploy_b, ready_b, post_deploy, compensate]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    environment: development
-    env:
-      NEEDS_JSON: ${{ toJSON(needs) }}
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/deploy-phase
-        with:
-          phase: summary
+          name: deploy-state-summary-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/enver-evidence/current/state.json
+          if-no-files-found: warn
+          retention-days: 14
