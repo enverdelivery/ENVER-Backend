@@ -9,8 +9,11 @@ internal static class RuntimeMapping
 {
     internal const string RedisHost = "master.enver-dev-valkey-v2.kb2qe0.use1.cache.amazonaws.com";
     internal const string Generation = "73041e6288899e1528f3b8f25c39e888";
+    // Non-secret DEV package pins, like the existing Media limits and Redis endpoint.
+    internal const string MediaBucketOwner = "926925605666";
 
-    internal static JsonObject Map(IReadOnlyDictionary<string, string> payloads, DeliveryTrace? trace = null)
+    internal static JsonObject Map(IReadOnlyDictionary<string, string> payloads, DeliveryTrace? trace = null,
+        bool enrollmentEnabled = false)
     {
         trace ??= new();
         try
@@ -65,7 +68,18 @@ internal static class RuntimeMapping
                 ["RateLimiting"] = new JsonObject { ["MaxActivePartitions"] = 5000 },
                 ["AuthenticationSecurityAuthority"] = new JsonObject { ["TableName"] = "enver-dev-authentication-authority", ["OperationTimeoutMilliseconds"] = 2000 },
                 ["AuthenticationComposition"] = new JsonObject { ["AuthorityRegion"] = "us-east-1", ["QuotaConfigurationVersion"] = "quota-development-academic-initial-v1",
-                    ["QuotaIdentityReference"] = "hmac-development-fecf274e-v1", ["QuotaGeneration"] = Generation }
+                    ["QuotaIdentityReference"] = "hmac-development-fecf274e-v1", ["QuotaGeneration"] = Generation },
+                ["Media"] = new JsonObject
+                {
+                    ["BucketName"] = "enver-dev-media-" + MediaBucketOwner, ["Region"] = "us-east-1",
+                    ["UploadSigningInstanceRole"] = "enver-dev-api-runtime", ["MaxReservationsPerWindow"] = 10,
+                    ["ReservationWindowMinutes"] = 10, ["ExpectedBucketOwner"] = MediaBucketOwner
+                },
+                ["RescuerEnrollment"] = new JsonObject
+                {
+                    ["Enabled"] = enrollmentEnabled, ["RulesVersion"] = "academic-v1", ["PolicyVersion"] = "academic-policy-v1",
+                    ["MaxAttempts"] = 10, ["WindowMinutes"] = 10
+                }
             };
             trace.Enter(DeliveryPhase.JsonBuild);
             result["Redis"]!["ConnectionString"] = redisString;

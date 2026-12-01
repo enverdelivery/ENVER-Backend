@@ -1,6 +1,15 @@
 // Review draft. The selected-host verifier is intentionally unavailable until qualified.
 import {createHash} from 'node:crypto';
-import {verifyRuntime, verifyChallenge} from './selected-host-evidence.mjs';
+import {verifyRuntime, verifyChallenge, prequalificationManifest} from './selected-host-evidence.mjs';
+// Review data only. Not selected by the live controller. A later gate must bind the
+// external candidate/rollback approvals and window, plus reviewed host and document pins.
+export const pendingRuntimeRelease = Object.freeze({
+  status: 'BLOCKED_PENDING_QUALIFICATION',
+  source: '5418a3c7b1731f6673bd580c61be2f3ea5390520',
+  candidate: prequalificationManifest,
+  previous: 'sha256:e1ce127a5651df1f2f34321a557967c8606b2ef9a2aa3cc6781395a6834288db',
+  runtimeContract: 'runtime-010-media-v2', rolloutWindow: null, hostEvidencePins: null, deploymentDocumentPin: null,
+});
 export const release = Object.freeze({candidate: 'sha256:e1ce127a5651df1f2f34321a557967c8606b2ef9a2aa3cc6781395a6834288db', previous: 'sha256:ac7b477c501a96f36854a981a66a6532d94672e1a71fe1edcf44c29e7738e651', source: '83d75fa628e042a6004a9cf118265c6f8c3de787',
   approval: 'approved-candidate-46355527838-1', created: '2026-11-30T05:02:45.031Z', expires: '2026-12-07T05:02:45.031Z',
   config:'sha256:254a782e6c7a5c6cad6da43b2dd4be9dc788a1f51fae49cfec255508ce11ffc0',

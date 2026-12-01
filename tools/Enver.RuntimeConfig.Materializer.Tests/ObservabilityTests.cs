@@ -81,6 +81,10 @@ internal static class ObservabilityTests
         var tempBinding = new MemoryRuntime(good, true);
         await Failure(tempBinding, new(p => { if (p == DeliveryPhase.TemporaryConfigParseValidation && tempBinding.Temp is not null) throw new JsonException(Canary); }),
             DeliveryPhase.TemporaryConfigParseValidation, "JsonException", canaries);
+        var invalidOwner = new MemoryRuntime(good, true) { CorruptOwner = true };
+        var rejection = await Failure(invalidOwner, new(), DeliveryPhase.TemporaryConfigBindingValidation, "DeliveryFailure", canaries);
+        Check(rejection.GetProperty("code").GetString() == "contract-invalid");
+        Check(!invalidOwner.Operations.ContainsKey("rename"));
 
         // Pin mismatch is preserved as a controlled safe code, without fallback/retry.
         using (var client = new AwsFailureClient(good, "redis", "unused") { PinMismatch = true })
@@ -105,7 +109,9 @@ internal static class ObservabilityTests
             Check(sequence.IndexOf(DeliveryPhase.FinalFileCheck) < sequence.IndexOf(DeliveryPhase.AtomicRename));
             Check(canaries.All(s => !output.ToString().Contains(s, StringComparison.Ordinal)));
             using var parsed = JsonDocument.Parse(success.Final!);
-            Check(parsed.RootElement.EnumerateObject().Count() == 6);
+            Check(parsed.RootElement.EnumerateObject().Count() == 8);
+            Check(parsed.RootElement.GetProperty("Media").GetProperty("ExpectedBucketOwner").ValueKind == JsonValueKind.String);
+            Check(parsed.RootElement.GetProperty("RescuerEnrollment").GetProperty("Enabled").ValueKind == JsonValueKind.False);
         }
         cases++;
         Console.WriteLine($"Observability scenarios: {cases}/{cases} PASS; {assertions}/{assertions} assertions PASS; real AWS/API calls and runtime filesystem writes=0.");
@@ -152,7 +158,7 @@ internal static class ObservabilityTests
         internal string OtherTemp = Other;
         internal readonly bool HadHistoric;
         internal bool ApiStarted => false; // No API startup capability exists in the injected runtime.
-        internal bool Disposed, PartialWriteFailure, PermissionFailure, RenameFailure, FinalValidationFailure, CleanupFailure;
+        internal bool Disposed, PartialWriteFailure, PermissionFailure, RenameFailure, FinalValidationFailure, CleanupFailure, CorruptOwner;
         internal int ResolveCalls, Creates, Commits;
         internal ISecretReader? Reader;
         internal MemoryRuntime(Dictionary<string, string> values, bool historic)
@@ -174,15 +180,23 @@ internal static class ObservabilityTests
             {
                 owner.Operation("write");
                 if (owner.PartialWriteFailure) { owner.Temp = "{partial:" + Canary; throw new IOException(Canary); }
-                owner.Temp = runtime.ToJsonString();
+                if (owner.CorruptOwner)
+                {
+                    var corrupted = runtime.DeepClone();
+                    corrupted["Media"]!["ExpectedBucketOwner"] = Canary;
+                    owner.Temp = corrupted.ToJsonString();
+                }
+                else owner.Temp = runtime.ToJsonString();
             }
             public void Flush() { owner.Operation("flush"); flushed = true; }
             public void ValidateConfiguration(DeliveryTrace trace)
             {
                 owner.Operation("validate-configuration");
                 using var stream = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(owner.Temp!));
+                using var raw = JsonDocument.Parse(stream);
+                stream.Position = 0;
                 var config = BindingDiagnostic.Defaults().AddJsonStream(stream).Build();
-                try { BindingDiagnostic.Validate(config, trace, ValidationTarget.TemporaryFile); }
+                try { BindingDiagnostic.Validate(config, raw.RootElement, trace, ValidationTarget.TemporaryFile); }
                 finally { (config as IDisposable)?.Dispose(); }
             }
             public void SetPermissions()
