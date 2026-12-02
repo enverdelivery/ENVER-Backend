@@ -23,6 +23,7 @@ return await SafeStartup.Run(async startup =>
     builder.Services.AddOrders();
     builder.Services.AddRatings();
     builder.Services.AddMedia(builder.Configuration);
+    builder.Services.AddReports();
 
     startup.Phase = StartupPhase.HostBuild;
     await using var app = builder.Build();
