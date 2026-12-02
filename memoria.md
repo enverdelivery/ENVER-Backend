@@ -1,5 +1,13 @@
 # Memoria de ENVER Backend
 
+## Incremento local 012 — Datos de pago del Rescatista
+
+`feature/rescuer-payment-details-012`, base `18ad688d085c4ca3b4e183d0f634c30d4cf8754a`. Cuatro rutas, sin wallet ni transferencias: titular y CLABE propios se administran con cuenta activa y se devuelven enmascarados; sólo el dueño activo de un pedido en entrega puede consultar el par vigente del asignado activo. No depende de modo, elegibilidad vigente ni 013. BSON separado por UUID y AES-GCM con material sintético versionado sólo en fixtures. El host normal no tiene proveedor habilitado y las cuatro rutas fallan cerrado sin crear la colección.
+
+La divulgación se decide en un snapshot Mongo de lectura (cuentas, pedido y registro cifrado), confirmado antes de descifrar. Auth normal queda fuera de esa transacción. Pruebas con barreras observaron cierre, borrado del registro e inactivación después del punto autorizado; una lectura nueva ya no divulga. PUT/DELETE atómicos; reconciliación acotada tras resultado incierto inyectado en el puerto, no pérdida de ACK de red. La semántica temporal queda pendiente de ratificación operativa, así como custodia/rotación/recuperación, configuración aprobada y TLS en todos los saltos. Sin purge 014 ni validación Android; bloqueos 010 y 011 intactos.
+
+Evidencia en [tareas 012](specs/012-rescuer-payment-details/task.md): restore locked y Release SDK 10.0.403, 74/74 unitarias dirigidas, 6/6 seguridad, 4/4 IT propias y 10/10 de regresión dirigida con Mongo real. Sin CI remoto para este incremento, commit, push, PR, AWS, Terraform ni despliegue.
+
 ## Incremento local 011 — Reportes e historial de mediación
 
 Autorizado en `feature/reports-mediation-011` sobre `716bae995ebd9d091fcd8c291d799d5475c5ec51` (PR documental #28). Tres rutas privadas, sin mediador ni mutación de Orders o Delivery. Alta sólo del solicitante activo con asignado en Aceptado/En camino/Llegué/Esperando confirmación; nuevas altas en Completado siguen pendientes. Mongo `reports` tiene índices de relación, historial y adjunto, y una relectura acotada resuelve replay/conflicto/ACK incierto. Únicos cambios de producto compartidos: registro en `Program.cs` y extracción interna de promoción en `OrderMediaService`, sin cambiar la marca ni el fallback de Orders.
