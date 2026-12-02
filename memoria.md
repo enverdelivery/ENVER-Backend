@@ -1,5 +1,9 @@
 # Memoria de ENVER Backend
 
+## Cierre local de Spec 013 — Aumento de recompensa
+
+T-RWD-001–011 completadas en alcance local; [matriz y evidencia](specs/013-order-reward-update/task.md). 73 casos formales de 013 y 172/172 focalizados en total; restore locked y build Release con `10.0.300` sin errores ni advertencias. SDK fijado `10.0.403` no disponible, CI revisado por inspección. Se conservan los 21 contratos V1 y se añade una ruta, para 22. Sin cambios de producción en el cierre, sin integración Android, AWS/DEV ni publicación.
+
 ## Materializador local para `5418a3c` — precalificación 010/Media
 
 Se restituye el contrato Media de cinco claves acreditado por el paquete `696ed03d` y se añade `ExpectedBucketOwner` como string no secreto fijado por paquete. El runtime materializado también proyecta las cinco claves académicas de 010 con `Enabled=false`. La variante `true` se ejercita sólo con fixtures locales mediante el mismo mapper; no hay switch de activación en producción. La validación no arranca la API ni sus dependencias. No cambian resolución/pins de secretos, escritura atómica, unidad, montaje ni selección de paquete.

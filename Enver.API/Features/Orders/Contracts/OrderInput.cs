@@ -70,7 +70,7 @@ public static class OrderInput
         return true;
     }
 
-    private static bool TryAmount(string? text, out decimal amount)
+    internal static bool TryAmount(string? text, out decimal amount)
     {
         amount = 0;
         if (string.IsNullOrEmpty(text)) return false;

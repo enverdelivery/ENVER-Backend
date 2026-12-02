@@ -23,6 +23,7 @@
     <Compile Include="../Shared/AuthenticationApiFactory.cs" Link="Shared/AuthenticationApiFactory.cs" />
     <Compile Include="../Shared/AuthenticationSecurityAuthorityFake.cs" Link="Shared/AuthenticationSecurityAuthorityFake.cs" />
     <Compile Include="../Shared/LoginTestScope.cs" Link="Shared/LoginTestScope.cs" />
+    <Compile Include="../Shared/RewardStoreProbe.cs" Link="Shared/RewardStoreProbe.cs" />
     <Using Include="Xunit" />
   </ItemGroup>
 
