@@ -14,6 +14,7 @@ internal static class UsersServiceCollectionExtensions
         var enrollment = RescuerEnrollmentOptions.Read(configuration);
         services.AddSingleton<IUserProfileStore>(sp => sp.GetRequiredService<MongoUserProfileStore>());
         services.AddScoped<UserProfileService>();
+        services.AddPaymentDetails();
         if (!enrollment.Enabled)
         {
             services.AddSingleton<IRescuerEligibility, DisabledRescuerEligibility>();
