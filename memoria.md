@@ -1,8 +1,32 @@
 # Memoria de ENVER Backend
 
+## Inventario V1 de la rama integrada
+
+**29 endpoints V1:** 21 base + 3 de Spec 011 + 4 de Spec 012 + 1 de Spec 013. El fix posterior de 012 no añade rutas. Este inventario corresponde a la rama del PR #30 sincronizada con `develop`, no a un despliegue.
+
+## Incremento local 012 — Datos de pago del Rescatista
+
+`feature/rescuer-payment-details-012`, base `18ad688d085c4ca3b4e183d0f634c30d4cf8754a`. Cuatro rutas, sin wallet ni transferencias: titular y CLABE propios se administran con cuenta activa y se devuelven enmascarados; sólo el dueño activo de un pedido en entrega puede consultar el par vigente del asignado activo. No depende de modo, elegibilidad vigente ni 013. BSON separado por UUID y AES-GCM con material sintético versionado sólo en fixtures. El host normal no tiene proveedor habilitado y las cuatro rutas fallan cerrado sin crear la colección.
+
+La divulgación se decide en un snapshot Mongo de lectura (cuentas, pedido y registro cifrado), confirmado antes de descifrar. Auth normal queda fuera de esa transacción. Pruebas con barreras observaron cierre, borrado del registro e inactivación después del punto autorizado; una lectura nueva ya no divulga. PUT/DELETE atómicos; reconciliación acotada tras resultado incierto inyectado en el puerto, no pérdida de ACK de red. La semántica temporal queda pendiente de ratificación operativa, así como custodia/rotación/recuperación, configuración aprobada y TLS en todos los saltos. Sin purge 014 ni validación Android; bloqueos 010 y 011 intactos.
+
+Evidencia en [tareas 012](specs/012-rescuer-payment-details/task.md): restore locked y Release SDK 10.0.403, 74/74 unitarias dirigidas, 6/6 seguridad, 4/4 IT propias y 10/10 de regresión dirigida con Mongo real. Sin CI remoto para este incremento, commit, push, PR, AWS, Terraform ni despliegue.
+
+Integrado en `develop` por PR #31 (`9702efc`). El fix posterior PR #32 (`8494140`) separa la validación de query de la autorización de negocio: con identidad y proveedor disponibles, una query presente se rechaza con `400` antes de leer cuenta, pedido o datos bancarios. Conserva `401` para identidad inválida y `503` si no está disponible el proveedor. No añade rutas.
+
+## Incremento local 011 — Reportes e historial de mediación
+
+Autorizado en `feature/reports-mediation-011` sobre `716bae995ebd9d091fcd8c291d799d5475c5ec51` (PR documental #28). Tres rutas privadas, sin mediador ni mutación de Orders o Delivery. Alta sólo del solicitante activo con asignado en Aceptado/En camino/Llegué/Esperando confirmación; nuevas altas en Completado siguen pendientes. Mongo `reports` tiene índices de relación, historial y adjunto, y una relectura acotada resuelve replay/conflicto/ACK incierto. Únicos cambios de producto compartidos: registro en `Program.cs` y extracción interna de promoción en `OrderMediaService`, sin cambiar la marca ni el fallback de Orders.
+
+El adaptador de evidencia pasa pruebas locales con almacenamiento simulado y Mongo real, pero no se registra en el host normal: sin verificación de copia remota sin overwrite, una nueva solicitud con adjunto no se confirma. Pendiente continuidad de verificación de marcas ante rotación, revisión de retención/014 y compatibilidad Android. No se alteraron gates de 010.
+
+Evidencia en [tareas 011](specs/011-reports-mediation/task.md): Release SDK 10.0.403, unitarias 64/64, seguridad dirigida 8/8 y confirmación Testcontainers 9/9 (3 Reports, 6 regresión Orders/Delivery/Media); hubo una tanda intermedia 6/9 con fallos de preparación no reproducidos en la confirmación. El escenario de ACK inyecta el resultado incierto en el puerto después de una escritura Mongo real, no una pérdida de red. Sin cambios a fixtures compartidos, budgets, AWS, Redis operativo, Terraform, CI, despliegue o initialize; sin commit, push ni PR.
+
+Integrado en `develop` por PR #29 (`18ad688`).
+
 ## Cierre local de Spec 013 — Aumento de recompensa
 
-T-RWD-001–011 completadas en alcance local; [matriz y evidencia](specs/013-order-reward-update/task.md). 73 casos formales de 013 y 172/172 focalizados en total; restore locked y build Release con `10.0.300` sin errores ni advertencias. SDK fijado `10.0.403` no disponible, CI revisado por inspección. Se conservan los 21 contratos V1 y se añade una ruta, para 22. Sin cambios de producción en el cierre, sin integración Android, AWS/DEV ni publicación.
+`POST /api/v1/orders/{id}/increase-reward`. T-RWD-001–011 PASS en alcance local; [matriz y evidencia](specs/013-order-reward-update/task.md). 73 casos formales (40 Unit, 16 Security, 17 Integration) y 172/172 focalizados en total. Restore locked y build Release con `10.0.300` sin errores ni advertencias. SDK fijado `10.0.403` no disponible, CI revisado por inspección. El corte aislado anterior a integrar 011 y 012 preservó los 21 contratos V1 previos y añadió una ruta, para 22 en ese corte histórico. Sin cambios de producción en el cierre, sin integración Android, AWS/DEV ni despliegue. Esta evidencia es anterior a la sincronización con `develop`.
 
 ## Materializador local para `5418a3c` — precalificación 010/Media
 

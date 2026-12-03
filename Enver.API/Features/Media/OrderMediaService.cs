@@ -23,7 +23,12 @@ public interface IOrderMediaStorage
 
 public sealed class OrderMediaService(IOrderMediaReservations reservations, IOrderMediaStorage storage, TimeProvider clock)
 {
-    public async Task<MediaAttachment> PrepareAsync(Guid owner, Guid mediaId, Guid createKey, string fingerprint, RequestBudget budget)
+    public Task<MediaAttachment> PrepareAsync(Guid owner, Guid mediaId, Guid createKey, string fingerprint, RequestBudget budget) =>
+        PrepareMarkedAsync(owner, mediaId,
+            Convert.ToHexString(SHA256.HashData(Encoding.ASCII.GetBytes($"v1:{owner:D}:{createKey:D}:{fingerprint}"))), budget);
+
+    // Only the backend supplies markers; the destination and conditional promotion are shared across purposes.
+    internal async Task<MediaAttachment> PrepareMarkedAsync(Guid owner, Guid mediaId, string marker, RequestBudget budget)
     {
         var (status, reservation) = await reservations.FindOwnedAsync(mediaId, owner, budget);
         if (budget.Cause != BudgetCancellationCause.None) return MediaAttachment.Unavailable;
@@ -38,8 +43,6 @@ public sealed class OrderMediaService(IOrderMediaReservations reservations, IOrd
             return MediaAttachment.NotUsable;
 
         var final = FinalKey(mediaId);
-        // Only the backend can write final objects. This marker binds the copy to an exact create attempt.
-        var marker = Convert.ToHexString(SHA256.HashData(Encoding.ASCII.GetBytes($"v1:{owner:D}:{createKey:D}:{fingerprint}")));
         var (finalStatus, existing) = await storage.HeadAsync(final, budget.Token);
         if (budget.Cause != BudgetCancellationCause.None) return MediaAttachment.Unavailable;
         if (finalStatus == MediaLookup.Found) return CheckFinal(existing);
@@ -83,5 +86,5 @@ public sealed class OrderMediaService(IOrderMediaReservations reservations, IOrd
     }
 
     private static bool ValidImage(MediaObject obj, string mime) => obj.ContentType == mime && obj.Size is >= 1 and <= MediaPresignService.MaxFileBytes;
-    private static string FinalKey(Guid id) => $"orders/{id:D}";
+    internal static string FinalKey(Guid id) => $"orders/{id:D}";
 }

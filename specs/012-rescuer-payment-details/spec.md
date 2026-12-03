@@ -1,12 +1,12 @@
 # Especificación 012 — Datos de pago del Rescatista
 
-**v0.1.0 · Borrador para revisión · Solo diseño.** [Constitución](../../.specify/memory/constitution.md).
+**v0.1.1 · Alcance autorizado para implementación local con datos y claves sintéticos.** Sin autorización operativa. [Constitución](../../.specify/memory/constitution.md).
 
 ## 1. Propósito y fuentes
 
 - **Observado:** `RescuerFlowHost.kt`/`RescuerBankScreen.kt` (FT-08) ofrecen datos bancarios opcionales durante el flujo local. `ValidacionBancaria.kt` admite 10/16/18 dígitos y sólo aplica verificador a 18. `PerfilScreen.kt:867–909` muestra titular y últimos cuatro; `SeguimientoScreen.kt:52` abre `PagoScreen.kt`, que permite ver/copiar la CLABE para un pago **fuera de ENVER**. Android guarda datos cifrados localmente (también `SecurityAlmacenamientoTest`, FT-09); FT-08/09/10 independientes no estuvieron disponibles. FT-05 original no define contrato bancario.
 - **Confirmado:** administrar datos mínimos para pago externo, separados de 005/010. No efectuar transferencias, SPEI, cobros, saldo, retiros, wallet ni verificación de cuenta/titular. No almacenar tarjetas (PAN), cuenta de 10 dígitos, CVV, NIP, contraseña, banco ni dato adicional. La UI demo de tarjeta/cuenta no amplía el alcance.
-- **Propuesta PAY-01:** persistir sólo `titular` y **CLABE**. La acción opcional no habilita ni reemplaza enrollment, `activeRole`, eligibility ni accept. Una cuenta activa puede administrar sus datos incluso antes de incorporarse; no hay información pública por ID de Rescatista.
+- **PAY-01 confirmado para el incremento local:** persistir sólo `titular` y **CLABE**. Una cuenta activa puede administrar sus datos antes de incorporarse o después de perder elegibilidad. Esta acción no habilita ni reemplaza enrollment, `activeRole`, eligibility ni accept. No hay información pública por ID de Rescatista.
 
 ## 2. Endpoints, actores y estados — PAY-02
 
@@ -27,14 +27,18 @@ Las tres primeras rutas sólo aplican a `sub` activo. La cuarta sólo permite al
 - Un documento privado por UUID, separado de `users`, `userProfiles`, Orders y elegibilidad; cifrado autenticado reversible de ambos valores con llave dedicada y versionada, adicional al cifrado del store, nonce por escritura y autenticación del contexto de usuario/versión. No indexar ni persistir CLABE en claro o últimos cuatro. DTOs de wire y persistencia separados.
 - PUT es reemplazo absoluto atómico, no patch; misma representación es idempotente para el estado, sin necesidad de `Idempotency-Key`. Dos PUT o PUT/DELETE se ordenan por la escritura confirmada (última gana), nunca resultan pares mezclados. El cliente no reintenta un PUT antiguo automáticamente tras editar/borrar: releer estado y confirmar reemplazo. DELETE sólo `204` tras ausencia/borrado confirmado; cualquier incertidumbre no reconciliable es `503`. 014 bloqueará escrituras concurrentes con purge antes de habilitarlo.
 
+- Ante escritura incierta, una lectura acotada del estado vigente puede confirmar el par normalizado pedido (PUT) o la ausencia (DELETE), no la autoría de la última mutación. Una mutación posterior puede cambiar ese estado; no se promete ausencia permanente. Sin evidencia suficiente, `503`, sin repetir la escritura.
+
 ## 4. Seguridad, errores y éxito — PAY-04
 
 `ProblemDetails` sanitizado con `code` y `traceId`, sin echo; `400 validation_failed`, `413 payload_too_large`, `415 unsupported_media_type`, `401` token inválido/revocado, `403` cuenta solicitante inactiva, `404 not_found` según §2, `503 temporarily_unavailable` para revocación, DB, estado o llave inciertos. Bearer y cuenta antes de leer/devolver PII. Para lectura de Order iniciar en pedido propio, no en tabla bancaria; comprobar autorización/estado en snapshot coherente y revalidar si falta certeza antes de divulgar. `Cache-Control: no-store` para las cuatro rutas. No loguear cuerpo, resultado bancario, últimos cuatro, proveedor de cifrado ni IDs; sólo operación/outcome/latencia/traceId. Nunca cifrar con llave JWT o de cuotas/cursor. Sin TLS protegido en todos los saltos que lleven datos bancarios **no habilitar flujo real**; HTTPS al viewer por sí solo no basta.
+
+Para el incremento local, el punto de autorización de Order es el snapshot Mongo único: solicitante activo, pedido propio, estado/asignación, receptor activo y registro vigente. Un cambio ya visible en ese snapshot impide divulgar si rompe las precondiciones; una mutación posterior que se solapa con una lectura autorizada no invalida retrospectivamente la respuesta. Confirmar la lectura dentro del presupuesto o fallar con `503`, sin fallback a lecturas independientes. JWT y revocación siguen en `Authentication.Normal`, fuera de la transacción; no se promete atomicidad con esos controles. Esta semántica queda pendiente de ratificación operativa. El host normal no registra material criptográfico para 012 y falla cerrado.
 
 ## 5. Criterios, compatibilidad e impacto móvil
 
 - **AC-PAY-01:** cuatro rutas, round trip con CLABE sintética y ceros, checksum estricto, CRUD propio y respuestas enmascaradas; nadie obtiene datos mediante otro UUID.
 - **AC-PAY-02:** matriz dueño/tercero/asignado × estados y documento/cuenta del rescuer; solo se entrega el par requerido a dueño autorizado, sin datos en caché/logs ni diagnóstico.
-- **AC-PAY-03:** ciphertext y versión recuperables con llave aprobada; fallo de llave `503`, no fallback ni exposición; PUT/DELETE concurrentes son atómicos; purge 014 elimina documento.
-- **Compatibilidad:** no cambia ninguno de los 21 contratos ni documentos BSON preexistentes; `GET /users/me` no gana campos. Android futuro: formulario CLABE-only con estado vacío honesto, reemplazo de ambos campos, opción mínima de retirada dentro de datos bancarios (no retiro de saldo), y mostrar/copy sensible sólo en orden permitido. No subir datos demo/locales automáticamente.
+- **AC-PAY-03:** ciphertext y versión recuperables con material sintético autorizado en pruebas; fallo de llave `503`, sin fallback ni exposición; PUT/DELETE concurrentes son atómicos. El borrado bancario propio se acredita localmente; 014 deberá eliminar por UUID sin descifrar, cercar la recreación y ocultar datos del sujeto cercado. No se acredita purge integral.
+- **Compatibilidad:** 21 contratos históricos más las tres rutas de 011 en la base local; ninguno cambia, ni sus documentos BSON. `GET /users/me` no gana campos. Android futuro: formulario CLABE-only con estado vacío honesto, reemplazo de ambos campos, opción mínima de retirada dentro de datos bancarios (no retiro de saldo), y mostrar/copy sensible sólo en orden permitido. No subir datos demo/locales automáticamente.
 - **Riesgos:** exposición de PII financiera, pérdida de llave y visibilidad de datos obsoletos. Pruebas locales con material sintético; producción/DEV operativo requieren custodia de llave separada y canal cifrado acreditados.
