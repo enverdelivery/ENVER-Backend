@@ -5,15 +5,46 @@ using Enver.API.Http;
 using Enver.API.Security;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.Filters;
 
 namespace Enver.API.Controllers;
 
 [ApiController]
 [Authorize(Policy = AuthenticationPolicies.Normal)]
+[RescuerPaymentDetailsController.RejectQuery]
 public sealed class RescuerPaymentDetailsController(RescuerPaymentDetailsService payments) : ControllerBase
 {
     private const string Own = "/api/v1/users/me/rescuer-payment-details";
     private enum Operation { ReadOwn, Replace, Remove, ReadForOrder }
+
+    // Apply the bank endpoint's HTTP contract to every action, after MVC model validation
+    // and before dispatch. Rejected input must not read the account, order or bank store.
+    [AttributeUsage(AttributeTargets.Class)]
+    private sealed class RejectQueryAttribute : ActionFilterAttribute
+    {
+        public override async Task OnActionExecutionAsync(ActionExecutingContext context, ActionExecutionDelegate next)
+        {
+            if (!context.HttpContext.Request.QueryString.HasValue)
+            {
+                await next();
+                return;
+            }
+
+            var controller = (RescuerPaymentDetailsController)context.Controller;
+            var status = controller.CheckIdentityAndKeys(out _);
+            context.HttpContext.Response.Headers.CacheControl = "no-store";
+            context.Result = new EmptyResult();
+            await ApiProblemDetails.TryWriteAsync(context.HttpContext, status ?? 400);
+        }
+    }
+
+    private int? CheckIdentityAndKeys(out Guid subject)
+    {
+        subject = default;
+        if (HttpContext.Features.Get<ValidatedJwtIdentity>() is not { } identity || !OrderInput.TryId(identity.Subject, out subject))
+            return 401;
+        return payments.Available ? null : 503;
+    }
 
     [HttpGet(Own)]
     public Task GetOwn() => ExecuteAsync(Operation.ReadOwn);
@@ -33,10 +64,8 @@ public sealed class RescuerPaymentDetailsController(RescuerPaymentDetailsService
         using var budget = new RequestBudget(3000, HttpContext.RequestAborted);
         try
         {
-            if (HttpContext.Features.Get<ValidatedJwtIdentity>() is not { } identity || !OrderInput.TryId(identity.Subject, out var subject))
-            { await ApiProblemDetails.TryWriteAsync(HttpContext, 401); return; }
-            if (!payments.Available) { await ApiProblemDetails.TryWriteAsync(HttpContext, 503); return; }
-            if (Request.QueryString.HasValue) { await ApiProblemDetails.TryWriteAsync(HttpContext, 400); return; }
+            if (CheckIdentityAndKeys(out var subject) is { } errorStatus)
+            { await ApiProblemDetails.TryWriteAsync(HttpContext, errorStatus); return; }
 
             if (operation != Operation.ReadForOrder)
             {
