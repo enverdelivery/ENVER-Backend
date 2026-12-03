@@ -16,6 +16,7 @@ public sealed class MongoReportStore(IMongoDatabase database, MongoDbOptions opt
     private static readonly SortDefinition<ReportDocument> Recent = Builders<ReportDocument>.Sort.Descending(x => x.CreatedAt).Descending(x => x.Id);
     private readonly SemaphoreSlim indexGate = new(1);
     private volatile bool indexesReady;
+    private readonly MongoAccountWriteBoundary boundary = new(database, options);
 
     public async Task<bool> EnsureIndexesAsync(RequestBudget budget) => (await RunAsync<object>(async token =>
     {
@@ -40,11 +41,12 @@ public sealed class MongoReportStore(IMongoDatabase database, MongoDbOptions opt
     public async Task<ReportStoreStatus> InsertAsync(Report report, RequestBudget budget)
     {
         if (!indexesReady) return ReportStoreStatus.Unavailable;
-        return (await RunAsync<Report>(async token =>
+        return (await RunAsync<Report>(token => boundary.RunAsync<Report?>(async (session, ct) =>
         {
-            await collection.InsertOneAsync(ReportDocument.From(report), cancellationToken: token);
+            if (!await boundary.TouchAsync(session, [report.AuthorId, report.RescuerId], ct)) return null;
+            await collection.InsertOneAsync(session, ReportDocument.From(report), cancellationToken: ct);
             return report;
-        }, budget)).Status;
+        }, token), budget)).Status;
     }
 
     public Task<ReportStoreResult<Report>> FindByRelationAsync(Guid orderId, Guid authorId, RequestBudget budget) =>

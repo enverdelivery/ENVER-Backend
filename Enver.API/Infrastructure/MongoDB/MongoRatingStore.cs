@@ -14,6 +14,7 @@ public sealed class MongoRatingStore(IMongoDatabase database, MongoDbOptions opt
         .WithWriteConcern(WriteConcern.WMajority).WithReadConcern(ReadConcern.Majority).WithReadPreference(ReadPreference.Primary);
     private readonly SemaphoreSlim indexGate = new(1);
     private volatile bool indexReady;
+    private readonly MongoAccountWriteBoundary boundary = new(database, options);
 
     public async Task<RatingInsert> InsertAsync(Rating rating, RequestBudget budget)
     {
@@ -22,10 +23,15 @@ public sealed class MongoRatingStore(IMongoDatabase database, MongoDbOptions opt
         {
             await EnsureIndexAsync(operation.Token);
             operation.ThrowIfCancellationRequested();
-            await collection.InsertOneAsync(new Row(rating.Id, rating.OrderId, rating.AuthorId, rating.RecipientId,
-                rating.Score, rating.Comment, rating.CreatedAt), cancellationToken: operation.Token);
+            var inserted = await boundary.RunAsync(async (session, ct) =>
+            {
+                if (!await boundary.TouchAsync(session, [rating.AuthorId, rating.RecipientId], ct)) return false;
+                await collection.InsertOneAsync(session, new Row(rating.Id, rating.OrderId, rating.AuthorId, rating.RecipientId,
+                    rating.Score, rating.Comment, rating.CreatedAt), cancellationToken: ct);
+                return true;
+            }, operation.Token);
             operation.ThrowIfCancellationRequested();
-            return RatingInsert.Confirmed;
+            return inserted ? RatingInsert.Confirmed : RatingInsert.Unavailable;
         }
         catch (MongoWriteException ex) when (ex.WriteConcernError is null && ex.WriteError?.Category == ServerErrorCategory.DuplicateKey)
         { return RatingInsert.Duplicate; }

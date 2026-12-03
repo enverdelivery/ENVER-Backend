@@ -206,14 +206,49 @@ internal static class Mongo026Evidence
 internal sealed class Mongo026Actor : IDisposable
 {
     private int readCommands;
-    public Mongo026Actor(Mongo024IntegrationScope scope)
+    public Mongo026Actor(Mongo024IntegrationScope scope, Action<string>? diagnostics = null, bool traceIndexInitialization = false,
+        Action<CommandStartedEvent>? observeCommand = null, bool traceTransactionOutcome = false,
+        Action<Exception>? observeIndexFailure = null, Action<CommandSucceededEvent>? observeIndexSuccess = null)
     {
         var settings = MongoClientFactory.CreateSettings(scope.Options);
         settings.ClusterConfigurator = builder =>
         {
+            if (observeIndexSuccess is not null)
+                builder.Subscribe<CommandSucceededEvent>(command =>
+                {
+                    if (command.CommandName == "createIndexes") observeIndexSuccess(command);
+                });
+            if (observeIndexFailure is not null)
+                builder.Subscribe<CommandFailedEvent>(command =>
+                {
+                    if (command.CommandName == "createIndexes") observeIndexFailure(command.Failure);
+                });
+            if (diagnostics is not null)
+            {
+                if (traceIndexInitialization)
+                    builder.Subscribe<CommandStartedEvent>(command =>
+                    {
+                        if (command.CommandName == "createIndexes") diagnostics("Mongo createIndexes START");
+                    });
+                builder.Subscribe<CommandFailedEvent>(command => diagnostics(
+                    $"Mongo {command.CommandName} {command.Failure.GetType().Name}" +
+                    (command.Failure is MongoCommandException server ? $" code={server.Code}" : "") +
+                    (command.Failure is MongoException mongo && mongo.HasErrorLabel("TransientTransactionError") ? " TransientTransactionError" : "")));
+                builder.Subscribe<CommandSucceededEvent>(command =>
+                {
+                    if (traceIndexInitialization && command.CommandName == "createIndexes")
+                        diagnostics("Mongo createIndexes PASS");
+                    if (traceTransactionOutcome && command.CommandName is "commitTransaction" or "abortTransaction")
+                        diagnostics($"Mongo {command.CommandName} reply writeConcernError={command.Reply.Contains("writeConcernError")}");
+                    if (command.Reply.TryGetValue("writeErrors", out var errors))
+                        foreach (var error in errors.AsBsonArray)
+                            diagnostics($"Mongo {command.CommandName} writeError code={error["code"].AsInt32}");
+                });
+            }
             builder.Subscribe<CommandStartedEvent>(command =>
             {
                 if (command.DatabaseNamespace.DatabaseName != scope.Options.DatabaseName) return;
+                observeCommand?.Invoke(command);
                 if (command.CommandName == "find") Interlocked.Increment(ref readCommands);
                 if (command.CommandName != "update") return;
                 var concern = command.Command.GetValue("writeConcern", new BsonDocument()).AsBsonDocument;

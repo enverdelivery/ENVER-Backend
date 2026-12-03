@@ -16,7 +16,7 @@ using static Enver.API.IntegrationTests.OrdersIntegrationTests;
 namespace Enver.API.IntegrationTests;
 
 [Collection(AuthenticationDependenciesCollection.Name)]
-public sealed class DeliveryIntegrationTests(AuthenticationDependenciesFixture fixture)
+public sealed class DeliveryIntegrationTests(AuthenticationDependenciesFixture fixture, Xunit.Abstractions.ITestOutputHelper output)
 {
     [Fact]
     public Task Http_lifecycle_enforces_server_eligibility_participation_paging_and_replays() => Mongo024IntegrationScope.SafelyAsync(async () =>
@@ -155,24 +155,61 @@ public sealed class DeliveryIntegrationTests(AuthenticationDependenciesFixture f
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public Task Concurrent_accept_competes_in_Mongo_with_accept_or_cancel(bool competeWithCancel) => Mongo024IntegrationScope.SafelyAsync(async () =>
+    public Task Concurrent_accept_competes_in_Mongo_with_accept_or_cancel(bool competeWithCancel) =>
+        RunDeliveryRaceAsync(competeWithCancel, 1);
+
+    [Fact]
+    public Task Accept_vs_accept_setup_and_race_are_stable_in_one_fixture() => RunDeliveryRaceAsync(false, 5);
+
+    private Task RunDeliveryRaceAsync(bool competeWithCancel, int iterations) => Mongo024IntegrationScope.SafelyAsync(async () =>
     {
         await using var scope = new Mongo024IntegrationScope(fixture);
-        using var peer = new Mongo026Actor(scope);
-        await Mongo026Evidence.WarmAsync(scope.Client);
+        var iteration = 0;
+        var phase = "fixture";
+        void Log(string message) => output.WriteLine($"Delivery {iteration}/{iterations} {phase}: {message}");
+        using var actor = new Mongo026Actor(scope, text => Log($"A {text}"), traceIndexInitialization: true, traceTransactionOutcome: true);
+        using var peer = new Mongo026Actor(scope, text => Log($"B {text}"), traceTransactionOutcome: true);
+        await Mongo026Evidence.WarmAsync(actor.Client);
         await Mongo026Evidence.WarmAsync(peer.Client);
-        var first = new MongoOrderStore(scope.Database, scope.Options);
+        var first = new MongoOrderStore(actor.Database, scope.Options);
         var second = new MongoOrderStore(peer.Database, scope.Options);
+        for (iteration = 1; iteration <= iterations; iteration++)
+        {
+            phase = "setup";
+            Log(iteration == 1 ? "START lazy index initialization" : "START reuse initialized store");
+            await RunIterationAsync();
+        }
+
+        async Task RunIterationAsync()
+        {
         var now = DateTimeOffset.FromUnixTimeMilliseconds(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()).UtcDateTime;
         var owner = Guid.NewGuid();
         var rescuerA = Guid.NewGuid();
         var rescuerB = Guid.NewGuid();
+        await scope.Users.InsertManyAsync(new[] { owner, rescuerA, rescuerB }.Select(id =>
+            new UserDocument(id, "Fixture", $"{id:N}@example.test", "fixture",
+                Enver.API.Features.Authentication.Core.UserStatus.Active, now, now)));
         var order = new Order(Guid.NewGuid(), owner, null, "Público",
             new(OrderCategory.Food, "Torta", null, 30, new("Salón", null, null, null, null), DeliveryPreference.Now, null),
             Order.V1Currency, OrderStatus.Published, now, now, null);
         using var setup = new RequestBudget(10000, default);
-        Assert.Equal(OrderStoreStatus.Confirmed, (await first.InsertAsync(new(order, Guid.NewGuid(), "fixture"), setup)).Status);
+        var account = await scope.Users.Find(x => x.Id == owner).SingleAsync();
+        Log($"orderId={order.Id:D} ownerStatus={account.Status} insertAttempt=1");
+        Assert.Equal(Enver.API.Features.Authentication.Core.UserStatus.Active, account.Status);
+        var inserted = await first.InsertAsync(new(order, Guid.NewGuid(), "fixture"), setup);
+        Log($"insertStatus={inserted.Status}");
+        var documents = scope.Database.GetCollection<OrderDocument>(MongoOrderStore.CollectionName);
+        var persisted = await documents.Find(x => x.Id == order.Id).SingleOrDefaultAsync();
+        Log($"persisted={(persisted is null ? "NO" : "YES")} initialStatus={persisted?.Status}");
+        Assert.Equal(OrderStoreStatus.Confirmed, inserted.Status);
+        Assert.NotNull(persisted);
+        Assert.Equal(OrderStatus.Published, persisted.Status);
+        Assert.Null(persisted.CancelledAt);
+        Assert.Null(persisted.RescuerId);
+        Assert.Null(persisted.Delivery);
+        Log("PASS");
 
+        phase = "race";
         var start = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var a = Compete(b => first.AdvanceDeliveryAsync(order.Id, rescuerA, OrderDeliveryAction.Accept, now.AddMilliseconds(1), b));
         var b = Compete(budget => competeWithCancel
@@ -180,6 +217,7 @@ public sealed class DeliveryIntegrationTests(AuthenticationDependenciesFixture f
             : second.AdvanceDeliveryAsync(order.Id, rescuerB, OrderDeliveryAction.Accept, now.AddMilliseconds(2), budget));
         start.SetResult();
         var results = await Task.WhenAll(a, b);
+        Log($"A={results[0].Status} B={results[1].Status}");
         var winner = Assert.Single(results, x => x.Status == OrderStoreStatus.Confirmed).Value!;
         Assert.Null(Assert.Single(results, x => x.Status == OrderStoreStatus.Missing).Value);
         Assert.Equal(winner, (await second.FindOwnedAsync(order.Id, owner, setup)).Value);
@@ -192,19 +230,21 @@ public sealed class DeliveryIntegrationTests(AuthenticationDependenciesFixture f
         }
         else
         {
-            var actor = results[0].Status == OrderStoreStatus.Confirmed ? rescuerA : rescuerB;
+            var winnerActor = results[0].Status == OrderStoreStatus.Confirmed ? rescuerA : rescuerB;
             Assert.Equal(OrderStatus.Accepted, winner.Status);
-            Assert.Equal(actor, winner.RescuerId);
-            Assert.Equal(new OrderDeliveryMark(actor, winner.UpdatedAt), winner.Delivery?.Accepted);
+            Assert.Equal(winnerActor, winner.RescuerId);
+            Assert.Equal(new OrderDeliveryMark(winnerActor, winner.UpdatedAt), winner.Delivery?.Accepted);
             Assert.Null(winner.Delivery?.Started);
             Assert.Null(winner.CancelledAt);
         }
+        Log($"PASS finalStatus={winner.Status}");
 
         async Task<OrderStoreResult<Order>> Compete(Func<RequestBudget, Task<OrderStoreResult<Order>>> write)
         {
             await start.Task;
             using var budget = new RequestBudget(10000, default);
             return await write(budget);
+        }
         }
     });
 

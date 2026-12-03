@@ -173,6 +173,11 @@ public sealed class ReportTests
             Objects[key] = new("image/png", 21, "synthetic-etag", null, null);
         }
 
+        public Task<MediaLookup> CheckActiveOwnerAsync(Guid owner, RequestBudget budget) =>
+            Task.FromResult(owner == reservation.OwnerId ? MediaLookup.Found : MediaLookup.AccessDenied);
+        public Task<bool> StartCopyAsync(Guid owner, Guid mediaId, Guid attempt, DateTime startedAt, RequestBudget budget) => Task.FromResult(true);
+        public Task FinishCopyAsync(Guid owner, Guid mediaId, Guid attempt, MediaCopyOutcome outcome, RequestBudget budget) => Task.CompletedTask;
+
         public Task<(MediaLookup Status, MediaReservation? Reservation)> FindOwnedAsync(Guid mediaId, Guid owner, RequestBudget budget) =>
             Task.FromResult<(MediaLookup, MediaReservation?)>(mediaId == Id && owner == reservation.OwnerId
                 ? (MediaLookup.Found, reservation) : (MediaLookup.Missing, null));
@@ -184,10 +189,13 @@ public sealed class ReportTests
                 ? (MediaLookup.Found, obj) : (MediaLookup.Missing, null));
         }
 
-        public async Task CopyIfAbsentAsync(string source, string target, MediaObject verified, string attachment, CancellationToken token)
+        public async Task<MediaCopyOutcome> CopyIfAbsentAsync(string source, string target, MediaObject verified, string attachment, CancellationToken token)
         {
             if (BeforeCopy is { } wait) await wait(token);
-            if (Objects.GetValueOrDefault(source) == verified && Objects.TryAdd(target, verified with { Attachment = attachment })) Interlocked.Increment(ref Copies);
+            if (Objects.GetValueOrDefault(source) != verified || !Objects.TryAdd(target, verified with { Attachment = attachment }))
+                return MediaCopyOutcome.Rejected;
+            Interlocked.Increment(ref Copies);
+            return MediaCopyOutcome.Completed;
         }
 
         public Task<IReadOnlyDictionary<string, string>?> SignReadsAsync(IReadOnlyList<string> keys, CancellationToken token)

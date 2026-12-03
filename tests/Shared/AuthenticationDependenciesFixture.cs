@@ -51,6 +51,8 @@ public sealed class AuthenticationDependenciesFixture : IAsyncLifetime
     public string RedisConnectionString => Redis.GetConnectionString();
     // Diagnóstico de infraestructura: permite distinguir restart de recreación sin exponer credenciales.
     public string RedisContainerId => Redis.Id;
+    public string MongoLifecycleDiagnostic =>
+        $"container={_mongo?.State} initialized={_initialized} ready={_mongoReady} stopping={_mongoStopping} cleanupStarted={_mongoCleanupStarted}";
 
     private MongoDbContainer Mongo => _mongo ?? throw new InvalidOperationException("MongoDB de pruebas no inicializado.");
     private RedisContainer Redis => _redis ?? throw new InvalidOperationException("Redis de pruebas no inicializado.");
@@ -363,6 +365,47 @@ public sealed class AuthenticationDependenciesFixture : IAsyncLifetime
         var result = await Mongo.ExecScriptAsync($"var hello = db.adminCommand({{hello:1}}); if (hello.setName !== '{ReplicaSetName}' || hello.isWritablePrimary !== true) quit(71); var target = db.getSiblingDB('{MongoDatabase}'); var write = target.getCollection('t015_probes').updateOne({{_id:'fixture'}}, {{$set:{{value:'fixture'}}}}, {{upsert:true}}); if (write.acknowledged !== true || target.getCollection('t015_probes').findOne({{_id:'fixture'}}) === null) quit(72);", cancellationToken);
         EnsureSuccess(result.ExitCode, "La sonda MongoDB no confirmó replica set primario y lectura/escritura.");
         MarkDirty();
+    }
+
+    public async Task VerifyMongoHealthIterationAsync(CancellationToken cancellationToken = default)
+    {
+        EnsureInitialized();
+        var key = MongoKey(Guid.NewGuid().ToString("N"));
+        // La limpieza de la fixture queda disponible aun si se interrumpe la sonda.
+        MarkDirty();
+        var result = await Mongo.ExecScriptAsync($$"""
+            let hello;
+            try { hello = db.adminCommand({hello: 1}); } catch (_) { quit(71); }
+            if (hello.setName !== '{{ReplicaSetName}}' || hello.isWritablePrimary !== true) quit(72);
+            const probes = db.getSiblingDB('{{MongoDatabase}}').getCollection('t015_probes');
+            const filter = {_id: '{{key}}'};
+            let failure = 0;
+            try {
+                if (probes.insertOne({_id: filter._id, value: 'health'}).acknowledged !== true) failure = 73;
+            } catch (_) { failure = 73; }
+            if (failure === 0) {
+                try { if (probes.findOne(filter)?.value !== 'health') failure = 74; }
+                catch (_) { failure = 74; }
+            }
+            let cleanup = 0;
+            try {
+                const deleted = probes.deleteOne(filter);
+                if (deleted.acknowledged !== true || (failure === 0 && deleted.deletedCount !== 1) || probes.findOne(filter) !== null) cleanup = 75;
+            } catch (_) { cleanup = 75; }
+            quit(failure && cleanup ? failure + 10 : failure || cleanup);
+            """, cancellationToken);
+        var phase = result.ExitCode switch
+        {
+            71 => "connect/hello",
+            72 => "primary",
+            73 => "write",
+            74 => "read",
+            75 => "cleanup",
+            83 => "write + cleanup",
+            84 => "read + cleanup",
+            _ => "mongosh/exec"
+        };
+        EnsureSuccess(result.ExitCode, $"La sonda MongoDB falló en la fase {phase}.");
     }
 
     public async Task WriteMongoAsync(string marker, CancellationToken cancellationToken = default)

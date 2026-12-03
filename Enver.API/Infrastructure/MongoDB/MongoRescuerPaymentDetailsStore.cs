@@ -14,6 +14,7 @@ public sealed class MongoRescuerPaymentDetailsStore(IMongoDatabase database, Mon
         .WithReadPreference(ReadPreference.Primary).WithReadConcern(ReadConcern.Majority).WithWriteConcern(Durable(options));
     private readonly IMongoCollection<BsonDocument> orders = database.GetCollection<BsonDocument>(MongoOrderStore.CollectionName);
     private readonly IMongoCollection<BsonDocument> users = database.GetCollection<BsonDocument>(options.UsersCollectionName);
+    private readonly MongoAccountWriteBoundary boundary = new(database, options);
 
     private static WriteConcern Durable(MongoDbOptions options) =>
         new("majority", TimeSpan.FromMilliseconds(options.OperationTimeoutMilliseconds), journal: true);
@@ -23,13 +24,14 @@ public sealed class MongoRescuerPaymentDetailsStore(IMongoDatabase database, Mon
             new PaymentResult<EncryptedPaymentDetails>(PaymentStatus.Unavailable), budget);
 
     public Task<PaymentStatus> ReplaceAsync(EncryptedPaymentDetails value, RequestBudget budget) =>
-        RunAsync(async token =>
+        RunAsync(token => boundary.RunAsync(async (session, ct) =>
         {
-            var result = await details.ReplaceOneAsync(ById(value.Owner), RescuerPaymentDetailsDocument.From(value).ToBsonDocument(),
-                new ReplaceOptions { IsUpsert = true }, token);
+            if (!await boundary.TouchAsync(session, [value.Owner], ct)) return PaymentStatus.Forbidden;
+            var result = await details.ReplaceOneAsync(session, ById(value.Owner), RescuerPaymentDetailsDocument.From(value).ToBsonDocument(),
+                new ReplaceOptions { IsUpsert = true }, ct);
             return result.IsAcknowledged && (result.MatchedCount == 1 || result.UpsertedId is not null)
                 ? PaymentStatus.Confirmed : PaymentStatus.Unavailable;
-        }, PaymentStatus.Unavailable, budget);
+        }, token), PaymentStatus.Unavailable, budget);
 
     public Task<PaymentStatus> DeleteAsync(Guid owner, RequestBudget budget) =>
         RunAsync(async token =>
@@ -79,7 +81,7 @@ public sealed class MongoRescuerPaymentDetailsStore(IMongoDatabase database, Mon
         return account.GetValue("status", BsonNull.Value) switch
         {
             BsonString { Value: "Active" } => true,
-            BsonString { Value: "Disabled" } => false,
+            BsonString { Value: "Disabled" or "DeletionLocked" } => false,
             _ => throw new FormatException("Estado de cuenta BSON inválido.")
         };
     }

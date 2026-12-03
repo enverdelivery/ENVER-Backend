@@ -1,8 +1,12 @@
 using Enver.API.Configuration;
 using Enver.API.Features.Authentication.Application.Ports;
+using Enver.API.Features.Users.Application;
 using Enver.API.Http;
 using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Mvc.Controllers;
 using Microsoft.Extensions.Options;
+using MongoDB.Driver;
+using MongoDB.Bson;
 
 namespace Enver.API.Security;
 
@@ -10,6 +14,7 @@ public sealed class RevocationAuthorizationHandler(
     IAuthenticationSecurityState securityState, ITokenRevocationStore revocations, IOptions<AuthenticationOptions> options) : IAuthorizationHandler
 {
     internal static readonly object OperationalFailureKey = new();
+    internal static readonly object LockedDeletionRetryKey = new();
     public async Task HandleAsync(AuthorizationHandlerContext context)
     {
         var requirements = context.Requirements.OfType<RevocationRequirement>().ToArray();
@@ -30,6 +35,22 @@ public sealed class RevocationAuthorizationHandler(
         var result = await revocations.CheckAsync(new("enver-api", jwt.Jti), budget).ConfigureAwait(false);
         if (result.Status is TokenRevocationReadStatus.Unavailable or TokenRevocationReadStatus.Uncertain)
         { OperationalFailure(http, context); return; }
+        if (!logout && result.Status == TokenRevocationReadStatus.NotRevoked &&
+            http.RequestServices.GetService<IAccountDeletionPreflight>() is { } accounts)
+        {
+            if (!Guid.TryParseExact(jwt.Subject, "D", out var subject)) { context.Fail(); return; }
+            DeletionAccountState state;
+            try { state = await accounts.ReadAccountAsync(subject, budget.Token); }
+            catch (Exception ex) when (ex is MongoException or BsonException or TimeoutException or FormatException or OperationCanceledException)
+            { OperationalFailure(http, context); return; }
+            if (state == DeletionAccountState.Unknown) { OperationalFailure(http, context); return; }
+            var ownDelete = HttpMethods.IsDelete(http.Request.Method) &&
+                http.GetEndpoint()?.Metadata.GetMetadata<ControllerActionDescriptor>()?.ControllerTypeInfo.AsType() ==
+                    typeof(Controllers.AccountDeletionController);
+            if (state == DeletionAccountState.Missing || (state == DeletionAccountState.Locked && !ownDelete))
+            { context.Fail(); return; }
+            if (state == DeletionAccountState.Locked && ownDelete) http.Items[LockedDeletionRetryKey] = true;
+        }
         if (result.Status == TokenRevocationReadStatus.NotRevoked || (logout && result.Status == TokenRevocationReadStatus.Revoked))
             foreach (var requirement in requirements) context.Succeed(requirement);
         else context.Fail();

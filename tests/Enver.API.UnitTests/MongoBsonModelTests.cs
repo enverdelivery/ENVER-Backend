@@ -44,13 +44,14 @@ public sealed class MongoBsonModelTests
     [Theory]
     [InlineData(UserStatus.Active, "Active")]
     [InlineData(UserStatus.Disabled, "Disabled")]
+    [InlineData(UserStatus.DeletionLocked, "DeletionLocked")]
     public void Only_approved_states_are_serialized_as_exact_strings(UserStatus status, string expected)
     {
         var bson = Document(status).ToBsonDocument();
         Assert.Equal(BsonType.String, bson["status"].BsonType);
         Assert.Equal(expected, bson["status"].AsString);
         Assert.Equal(status, BsonSerializer.Deserialize<UserDocument>(bson).Status);
-        Assert.Equal(new[] { UserStatus.Active, UserStatus.Disabled }, Enum.GetValues<UserStatus>());
+        Assert.Equal(new[] { UserStatus.Active, UserStatus.Disabled, UserStatus.DeletionLocked }, Enum.GetValues<UserStatus>());
     }
 
     [Theory]

@@ -12,6 +12,7 @@ public sealed class MongoOrderStore(IMongoDatabase database, MongoDbOptions opti
 {
     public const string CollectionName = "orders";
     private readonly IMongoCollection<OrderDocument> collection = database.GetCollection<OrderDocument>(CollectionName);
+    private readonly MongoAccountWriteBoundary boundary = new(database, options);
     private static readonly FilterDefinitionBuilder<OrderDocument> Filter = Builders<OrderDocument>.Filter;
     private static readonly SortDefinition<OrderDocument> Recent = Builders<OrderDocument>.Sort.Descending(x => x.CreatedAt).Descending(x => x.Id);
     private readonly SemaphoreSlim indexGate = new(1);
@@ -68,11 +69,12 @@ public sealed class MongoOrderStore(IMongoDatabase database, MongoDbOptions opti
         // Antes del primer insert confirmado, cada instancia comprueba el índice único en Mongo.
         var ready = await RunAsync<object>(async token => { await EnsureIndexesAsync(token); return this; }, budget);
         if (ready.Status != OrderStoreStatus.Confirmed) return new(OrderStoreStatus.Unavailable);
-        return await RunAsync<Order>(async token =>
+        return await RunAsync<Order>(token => boundary.RunAsync<Order?>(async (session, ct) =>
         {
-            await collection.InsertOneAsync(OrderDocument.From(creation), cancellationToken: token);
+            if (!await boundary.TouchAsync(session, [creation.Order.OwnerId], ct)) return null;
+            await collection.InsertOneAsync(session, OrderDocument.From(creation), cancellationToken: ct);
             return creation.Order;
-        }, budget);
+        }, token), budget);
     }
 
     public Task<OrderStoreResult<Order>> FindVisibleAsync(Guid id, Guid viewer, RequestBudget budget) =>
@@ -103,18 +105,22 @@ public sealed class MongoOrderStore(IMongoDatabase database, MongoDbOptions opti
     }, budget);
 
     private Task<OrderStoreResult<Order>> UpdateAsync(FilterDefinition<OrderDocument> filter,
-        UpdateDefinition<OrderDocument> update, RequestBudget budget) =>
-        RunAsync<Order>(async token =>
+        UpdateDefinition<OrderDocument> update, bool shared, RequestBudget budget) =>
+        RunAsync<Order>(token => boundary.RunAsync<Order?>(async (session, ct) =>
         {
-            var row = await collection.FindOneAndUpdateAsync(filter, update,
-                new FindOneAndUpdateOptions<OrderDocument> { ReturnDocument = ReturnDocument.After }, token);
+            var order = await collection.Find(session, filter).FirstOrDefaultAsync(ct);
+            if (order is null) return null;
+            var participants = shared && order.RescuerId is { } assigned ? new[] { order.OwnerId, assigned } : [order.OwnerId];
+            if (!await boundary.TouchAsync(session, participants, ct)) return null;
+            var row = await collection.FindOneAndUpdateAsync(session, filter, update,
+                new FindOneAndUpdateOptions<OrderDocument> { ReturnDocument = ReturnDocument.After }, ct);
             return row?.ToOrder();
-        }, budget);
+        }, token), budget);
 
     public Task<OrderStoreResult<Order>> CancelPublishedAsync(Guid id, Guid owner, DateTime now, RequestBudget budget) =>
         UpdateAsync(Filter.Eq(x => x.Id, id) & Filter.Eq(x => x.OwnerId, owner) & Filter.Eq(x => x.Status, OrderStatus.Published),
             Builders<OrderDocument>.Update.Set(x => x.Status, OrderStatus.Cancelled)
-                .Max(x => x.UpdatedAt, now).Set(x => x.CancelledAt, now), budget);
+                 .Max(x => x.UpdatedAt, now).Set(x => x.CancelledAt, now), false, budget);
 
     public Task<OrderStoreResult<Order>> AdvanceDeliveryAsync(Guid id, Guid actor, OrderDeliveryAction action, DateTime now,
         RequestBudget budget)
@@ -141,6 +147,13 @@ public sealed class MongoOrderStore(IMongoDatabase database, MongoDbOptions opti
         var update = Builders<OrderDocument>.Update.Set(x => x.Status, next).Max(x => x.UpdatedAt, now)
             .Set(mark, new OrderDeliveryMarkDocument { ActorId = actor, At = now });
         if (action == OrderDeliveryAction.Accept) update = update.Set(x => x.RescuerId, actor);
-        return UpdateAsync(filter, update, budget);
+        if (action != OrderDeliveryAction.Accept) return UpdateAsync(filter, update, true, budget);
+        return RunAsync<Order>(token => boundary.RunAsync<Order?>(async (session, ct) =>
+        {
+            var order = await collection.Find(session, filter).FirstOrDefaultAsync(ct);
+            if (order is null || !await boundary.TouchAsync(session, [order.OwnerId, actor], ct)) return null;
+            return (await collection.FindOneAndUpdateAsync(session, filter, update,
+                new FindOneAndUpdateOptions<OrderDocument> { ReturnDocument = ReturnDocument.After }, ct))?.ToOrder();
+        }, token), budget);
     }
 }

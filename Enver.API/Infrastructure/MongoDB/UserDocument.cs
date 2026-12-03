@@ -68,6 +68,7 @@ public sealed class UserDocument
             {
                 "Active" => UserStatus.Active,
                 "Disabled" => UserStatus.Disabled,
+                "DeletionLocked" => UserStatus.DeletionLocked,
                 _ => throw new FormatException("Estado BSON incompatible.")
             };
         }
@@ -78,6 +79,7 @@ public sealed class UserDocument
             {
                 UserStatus.Active => "Active",
                 UserStatus.Disabled => "Disabled",
+                UserStatus.DeletionLocked => "DeletionLocked",
                 _ => throw new BsonSerializationException("Estado BSON incompatible.")
             });
         }

@@ -18,7 +18,7 @@ public sealed class MediaOptions
 
 public enum MediaStatus { Pending, Ready, Rejected }
 public sealed record MediaReservation(Guid MediaId, Guid OwnerId, string ObjectKey, string ContentType,
-    MediaStatus Status, DateTime CreatedAt, DateTime UploadExpiresAt);
+    MediaStatus Status, DateTime CreatedAt, DateTime UploadExpiresAt, bool Managed = false);
 public enum QuotaOutcome { Granted, Exceeded, Unavailable }
 public interface IMediaReservationStore
 {
@@ -37,16 +37,16 @@ public interface IMediaUploadSigner
     Task<SignedMediaUpload?> SignAsync(MediaReservation reservation, CancellationToken token);
 }
 
-public sealed class MediaPresignResponse(Guid mediaId, SignedMediaUpload upload)
+public sealed class MediaPresignResponse(Guid mediaId)
 {
     public Guid MediaId { get; } = mediaId;
-    public string UploadUrl => upload.Url;
-    public IReadOnlyDictionary<string, string> UploadFields => upload.Fields;
+    public string UploadUrl => $"/api/v1/media/{MediaId:D}/upload";
+    public string UploadMethod => "PUT";
     public int ExpiresIn => MediaPresignService.ExpiresIn;
     public string? ImageUrl => null;
 }
 
-public sealed class MediaPresignService(IUserStore accounts, IMediaReservationStore store, IMediaUploadSigner signer,
+public sealed class MediaPresignService(IUserStore accounts, IMediaReservationStore store,
     IOptions<MediaOptions> options, TimeProvider clock)
 {
     public const int ExpiresIn = 300;
@@ -76,10 +76,12 @@ public sealed class MediaPresignService(IUserStore accounts, IMediaReservationSt
         var id = Guid.NewGuid();
         now = clock.GetUtcNow();
         var reservation = new MediaReservation(id, owner, $"staging/orders/{owner:D}/{id:D}.{extension}", mime,
-            MediaStatus.Pending, now.UtcDateTime, now.AddSeconds(ExpiresIn).UtcDateTime);
-        // Una reserva consumida no se devuelve ante un resultado incierto. Nunca entregar un POST antes del ACK Mongo.
+            MediaStatus.Pending, now.UtcDateTime, now.AddSeconds(ExpiresIn).UtcDateTime, Managed: true);
+        // Confirm Mongo first; this response grants no direct S3 access.
         if (!await store.ReserveAsync(reservation, budget) || budget.Cause != BudgetCancellationCause.None) return (503, null, null);
-        var upload = await signer.SignAsync(reservation, budget.Token).WaitAsync(budget.Token);
-        return upload is null || budget.Cause != BudgetCancellationCause.None ? (503, null, null) : (201, new(id, upload), null);
+        var current = await accounts.FindByIdAsync(owner, budget);
+        if (current.Status == UserReadStatus.Unavailable || budget.Cause != BudgetCancellationCause.None) return (503, null, null);
+        return current.Status == UserReadStatus.Found && current.User is { Status: UserStatus.Active } active && active.Id == owner
+            ? (201, new(id), null) : (403, null, null);
     }
 }

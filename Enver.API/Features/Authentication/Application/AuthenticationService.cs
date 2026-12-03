@@ -57,7 +57,7 @@ public sealed class AuthenticationService(IRegisterAdmission admission, IRegiste
         }
         var check = passwords.Verify(read.User!, input.Password!, budget);
         if (budget.Cause != BudgetCancellationCause.None || check == PasswordVerificationStatus.Unavailable) return new(LoginStatus.Unavailable);
-        if (read.User!.Status == UserStatus.Disabled || check == PasswordVerificationStatus.Failed) return new(LoginStatus.AuthenticationFailed);
+        if (read.User!.Status != UserStatus.Active || check == PasswordVerificationStatus.Failed) return new(LoginStatus.AuthenticationFailed);
         if (check == PasswordVerificationStatus.SuccessRehashNeeded)
         {
             var rehash = await new PasswordRehashCoordinator(users, passwords).ResolveAsync(read.User, check, input.Password!, budget).ConfigureAwait(false);

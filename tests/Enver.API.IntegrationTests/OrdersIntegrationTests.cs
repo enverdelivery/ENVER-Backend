@@ -18,7 +18,7 @@ using MongoDB.Driver;
 namespace Enver.API.IntegrationTests;
 
 [Collection(AuthenticationDependenciesCollection.Name)]
-public sealed class OrdersIntegrationTests(AuthenticationDependenciesFixture fixture)
+public sealed class OrdersIntegrationTests(AuthenticationDependenciesFixture fixture, Xunit.Abstractions.ITestOutputHelper output)
 {
     internal const string Root = "/api/v1/orders";
     internal const string Payload = """
@@ -35,7 +35,7 @@ public sealed class OrdersIntegrationTests(AuthenticationDependenciesFixture fix
             configureServices: services =>
             {
                 services.AddSingleton<IOrderMediaStorage>(storage);
-                services.AddSingleton<IMediaUploadSigner>(storage);
+                services.AddSingleton<IManagedMediaStorage>(storage);
                 services.PostConfigure<MediaOptions>(o => { o.MaxReservationsPerWindow = 10; o.ReservationWindowMinutes = 10; });
             });
         using var setup = new RequestBudget(15000, default);
@@ -45,7 +45,13 @@ public sealed class OrdersIntegrationTests(AuthenticationDependenciesFixture fix
         using var presigned = await SendAsync(scope, owner.Token, HttpMethod.Post, "/api/v1/media/presign", payload: """{"fileName":"foto.png","contentType":"image/png"}""");
         using var reservation = await JsonAsync(presigned, 201);
         var mediaId = reservation.RootElement.GetProperty("mediaId").GetGuid();
-        storage.UploadedKey = reservation.RootElement.GetProperty("uploadFields").GetProperty("key").GetString();
+        var uploadUrl = reservation.RootElement.GetProperty("uploadUrl").GetString()!;
+        using var upload = new HttpRequestMessage(HttpMethod.Put, uploadUrl) { Content = new ByteArrayContent(new byte[20]) };
+        upload.Headers.Authorization = new AuthenticationHeaderValue("Bearer", owner.Token);
+        upload.Content.Headers.ContentType = new MediaTypeHeaderValue("image/png");
+        using var uploaded = await scope.Client.SendAsync(upload);
+        using var uploadResult = await JsonAsync(uploaded, 200);
+        Assert.Equal(mediaId, uploadResult.RootElement.GetProperty("mediaId").GetGuid());
         var key = Guid.NewGuid();
         var payload = Payload.Replace("\"mediaId\":null", $"\"mediaId\":\"{mediaId:D}\"", StringComparison.Ordinal);
         using var created = await SendAsync(scope, owner.Token, HttpMethod.Post, Root, key, payload);
@@ -67,19 +73,19 @@ public sealed class OrdersIntegrationTests(AuthenticationDependenciesFixture fix
         Assert.Equal(OrderStoreStatus.Duplicate, (await store.InsertAsync(duplicate, setup)).Status);
     }
 
-    private sealed class MongoMediaFixture : IMediaUploadSigner, IOrderMediaStorage
+    private sealed class MongoMediaFixture : IManagedMediaStorage, IOrderMediaStorage
     {
         public string? UploadedKey;
         public int Promotions;
         private string? target;
         private MediaObject? copy;
-        public Task<SignedMediaUpload?> SignAsync(MediaReservation reservation, CancellationToken token) => Task.FromResult<SignedMediaUpload?>(
-            new("https://media.invalid", new Dictionary<string, string> { ["key"] = reservation.ObjectKey }));
+        public Task<MediaCopyOutcome> PutAsync(string key, string mime, Stream content, long length, Guid attempt, CancellationToken token)
+        { Assert.Equal(20, length); UploadedKey = key; return Task.FromResult(MediaCopyOutcome.Completed); }
         public Task<(MediaLookup, MediaObject?)> HeadAsync(string key, CancellationToken token) => Task.FromResult(key == UploadedKey
             ? (MediaLookup.Found, (MediaObject?)new MediaObject("image/png", 20, "etag", null, null)) : key == target
             ? (MediaLookup.Found, copy) : (MediaLookup.Missing, null));
-        public Task CopyIfAbsentAsync(string source, string destination, MediaObject verified, string attachment, CancellationToken token)
-        { Assert.Equal(UploadedKey, source); target = destination; copy = verified with { Attachment = attachment }; Promotions++; return Task.CompletedTask; }
+        public Task<MediaCopyOutcome> CopyIfAbsentAsync(string source, string destination, MediaObject verified, string attachment, CancellationToken token)
+        { Assert.Equal(UploadedKey, source); target = destination; copy = verified with { Attachment = attachment }; Promotions++; return Task.FromResult(MediaCopyOutcome.Completed); }
         public Task<IReadOnlyDictionary<string, string>?> SignReadsAsync(IReadOnlyList<string> keys, CancellationToken token) =>
             Task.FromResult<IReadOnlyDictionary<string, string>?>(keys.ToDictionary(k => k, k => $"https://media.invalid/{k}?signed=true"));
     }
@@ -207,38 +213,212 @@ public sealed class OrdersIntegrationTests(AuthenticationDependenciesFixture fix
     });
 
     [Fact]
+    public Task Cancellation_setup_stability_without_concurrent_writes() => Mongo024IntegrationScope.SafelyAsync(async () =>
+    {
+        var iteration = 0;
+        var phase = "Order store/index init";
+        void Log(string message) => output.WriteLine($"Cancel setup {iteration}/10 {phase}: {message}");
+        try
+        {
+            Log("START fixture scope and actors");
+            await using var scope = new Mongo024IntegrationScope(fixture);
+            using var firstActor = new Mongo026Actor(scope, text => Log($"actor A: {text}"), traceIndexInitialization: true);
+            using var peer = new Mongo026Actor(scope, text => Log($"actor B: {text}"), traceIndexInitialization: true);
+            await Mongo026Evidence.WarmAsync(firstActor.Client);
+            await Mongo026Evidence.WarmAsync(peer.Client);
+            IOrderStore[] stores = [new MongoOrderStore(firstActor.Database, scope.Options), new MongoOrderStore(peer.Database, scope.Options)];
+            var orders = scope.Database.GetCollection<OrderDocument>(MongoOrderStore.CollectionName);
+            Log("PASS fixture scope and actors; indexes remain lazy");
+
+            for (iteration = 1; iteration <= 10; iteration++)
+            {
+                phase = "Account setup";
+                Log("START");
+                var now = DateTimeOffset.FromUnixTimeMilliseconds(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()).UtcDateTime;
+                var owner = Guid.NewGuid();
+                var account = new UserDocument(owner, "Fixture", $"{owner:N}@example.test", "fixture", UserStatus.Active, now, now);
+                await scope.Users.InsertOneAsync(account);
+                Assert.Equal(UserStatus.Active, (await scope.Users.Find(x => x.Id == owner).SingleAsync()).Status);
+                Log("PASS");
+
+                phase = "Order store/index init";
+                Log(iteration == 1 ? "lazy on first insert of each actor" : "reuse initialized stores");
+                phase = "Order creation";
+                Log("START");
+                var creations = stores.Select(_ => NewCancellationCreation(owner, now)).ToArray();
+                using var budget = new RequestBudget(10000, default);
+                for (var actor = 0; actor < stores.Length; actor++)
+                {
+                    var result = await stores[actor].InsertAsync(creations[actor], budget);
+                    Log($"actor {actor + 1} insert: {result.Status}");
+                    Assert.Equal(OrderStoreStatus.Confirmed, result.Status);
+                }
+                Log("PASS");
+
+                phase = "State verification";
+                Log("START");
+                foreach (var creation in creations)
+                {
+                    var persisted = await stores[0].FindOwnedAsync(creation.Order.Id, owner, budget);
+                    Assert.Equal(OrderStoreStatus.Confirmed, persisted.Status);
+                    var order = Assert.IsType<Order>(persisted.Value);
+                    Assert.Equal(OrderStatus.Published, order.Status);
+                    Assert.Null(order.RescuerId);
+                    Assert.Null(order.CancelledAt);
+                }
+                Log("PASS");
+
+                phase = "Cleanup";
+                Log("START");
+                var orderIds = creations.Select(x => x.Order.Id).ToArray();
+                Assert.Equal(2L, (await orders.DeleteManyAsync(Builders<OrderDocument>.Filter.In(x => x.Id, orderIds))).DeletedCount);
+                Assert.Equal(1L, (await scope.Users.DeleteOneAsync(x => x.Id == owner)).DeletedCount);
+                Log("PASS");
+                Log("ITERATION PASS");
+            }
+            iteration = 0;
+            phase = "Cleanup private scope";
+        }
+        catch (Exception ex)
+        {
+            // Raw driver messages can contain connection or document data.
+            var message = ex is Xunit.Sdk.XunitException ? ex.Message : "driver/fixture message withheld";
+            Log($"FAIL {ex.GetType().Name}: {message}");
+            throw;
+        }
+    });
+
+    [Fact]
     public Task Concurrent_cancellation_has_exactly_one_confirmed_mutation() => Mongo024IntegrationScope.SafelyAsync(async () =>
     {
         await using var scope = new Mongo024IntegrationScope(fixture);
-        using var peer = new Mongo026Actor(scope);
-        await Mongo026Evidence.WarmAsync(scope.Client);
+        var iteration = 0;
+        var phase = "fixture setup";
+        using var release = new ManualResetEventSlim();
+        var armed = 0;
+        var arrivals = 0;
+        var timedOut = 0;
+        void Log(string message) => output.WriteLine($"Cancel race {iteration}/5 {phase}: {message}");
+        Action<MongoDB.Driver.Core.Events.CommandStartedEvent> Observe(string actor)
+        {
+            var entered = 0;
+            return command =>
+            {
+                if (Volatile.Read(ref armed) == 0 || !command.Command.Contains("autocommit")) return;
+                Log($"actor {actor} transaction command={command.CommandName}");
+                if (command.CommandName != "update" ||
+                    command.Command.GetValue("update", "") != scope.Options.UsersCollectionName ||
+                    Interlocked.Exchange(ref entered, iteration) == iteration) return;
+                Log($"actor {actor} at account write barrier");
+                if (Interlocked.Increment(ref arrivals) == 2) release.Set();
+                if (!release.Wait(TimeSpan.FromSeconds(2))) Interlocked.Exchange(ref timedOut, 1);
+            };
+        }
+        using var firstActor = new Mongo026Actor(scope, text => Log($"actor A: {text}"), observeCommand: Observe("A"));
+        using var peer = new Mongo026Actor(scope, text => Log($"actor B: {text}"), observeCommand: Observe("B"));
+        await Mongo026Evidence.WarmAsync(firstActor.Client);
         await Mongo026Evidence.WarmAsync(peer.Client);
-        IOrderStore a = new MongoOrderStore(scope.Database, scope.Options), b = new MongoOrderStore(peer.Database, scope.Options);
+        IOrderStore a = new MongoOrderStore(firstActor.Database, scope.Options), b = new MongoOrderStore(peer.Database, scope.Options);
+        var orders = scope.Database.GetCollection<OrderDocument>(MongoOrderStore.CollectionName);
+        for (iteration = 1; iteration <= 5; iteration++)
+        {
+            phase = "setup";
+            Log("START");
+            var now = DateTimeOffset.FromUnixTimeMilliseconds(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()).UtcDateTime;
+            var creation = NewCancellationCreation(Guid.NewGuid(), now);
+            var order = creation.Order;
+            await scope.Users.InsertOneAsync(new UserDocument(order.OwnerId, "Fixture", $"{order.OwnerId:N}@example.test", "fixture",
+                UserStatus.Active, now, now));
+            using var setup = new RequestBudget(10000, default);
+            foreach (var store in new[] { a, b })
+            {
+                var prepared = await store.InsertAsync(creation with
+                    { Order = order with { Id = Guid.NewGuid() }, IdempotencyKey = Guid.NewGuid() }, setup);
+                Log($"sequential insert={prepared.Status}");
+                Assert.Equal(OrderStoreStatus.Confirmed, prepared.Status);
+            }
+            var created = await a.InsertAsync(creation, setup);
+            Log($"target insert={created.Status}");
+            Assert.Equal(OrderStoreStatus.Confirmed, created.Status);
+            var initial = await orders.Find(x => x.Id == order.Id).SingleAsync();
+            Assert.Equal(OrderStatus.Published, initial.Status);
+            Assert.Null(initial.CancelledAt);
+            Assert.Null(initial.RescuerId);
+            Assert.Null(initial.Delivery);
+            Log("PASS");
+
+            phase = "race";
+            arrivals = timedOut = 0;
+            release.Reset();
+            var start = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            async Task<OrderStoreResult<Order>> Cancel(IOrderStore store, int offset)
+            {
+                await start.Task;
+                using var budget = new RequestBudget(10000, default);
+                return await store.CancelPublishedAsync(order.Id, order.OwnerId, now.AddMilliseconds(offset), budget);
+            }
+            var cancelA = Cancel(a, 1);
+            var cancelB = Cancel(b, 2);
+            Volatile.Write(ref armed, 1);
+            start.SetResult();
+            OrderStoreResult<Order>[] results;
+            try { results = await Task.WhenAll(cancelA, cancelB); }
+            finally { Volatile.Write(ref armed, 0); }
+            var count = results.Count(x => x.Status == OrderStoreStatus.Confirmed);
+            Log($"A={results[0].Status} B={results[1].Status} confirmed={count} barrier={arrivals}/2 timeout={timedOut}");
+            phase = "final state";
+            var final = await orders.Find(x => x.Id == order.Id).SingleAsync();
+            Log($"status={final.Status} assigned={final.RescuerId is not null} delivery={final.Delivery is not null} cancelledAt={final.CancelledAt:O} updatedAt={final.UpdatedAt:O}");
+            Assert.True(arrivals == 2 && timedOut == 0, "Both transactions must reach the account write barrier before release.");
+            Assert.Equal(1, count);
+            Assert.Equal(OrderStatus.Cancelled, final.Status);
+            Assert.Null(final.RescuerId);
+            Assert.Null(final.Delivery);
+            var expectedTime = now.AddMilliseconds(results[0].Status == OrderStoreStatus.Confirmed ? 1 : 2);
+            Assert.Equal(expectedTime, final.CancelledAt);
+            Assert.Equal(expectedTime, final.UpdatedAt);
+            Assert.Equal(creation.IdempotencyKey, final.IdempotencyKey);
+            Assert.Equal(creation.Fingerprint, final.Fingerprint);
+            Assert.Single(results, x => x.Status == OrderStoreStatus.Missing);
+            var changed = Assert.Single(results, x => x.Status == OrderStoreStatus.Confirmed).Value;
+            Assert.Equal(final.ToOrder(), changed);
+            Log("ITERATION PASS");
+        }
+    });
+
+    [Fact]
+    public Task Concurrent_creation_and_lost_ack_preserve_idempotency() => Mongo024IntegrationScope.SafelyAsync(async () =>
+    {
+        await using var scope = new Mongo024IntegrationScope(fixture);
+        using var firstActor = new Mongo026Actor(scope, output.WriteLine);
+        using var peer = new Mongo026Actor(scope, output.WriteLine);
+        await Mongo026Evidence.WarmAsync(firstActor.Client);
+        await Mongo026Evidence.WarmAsync(peer.Client);
+        IOrderStore a = new MongoOrderStore(firstActor.Database, scope.Options), b = new MongoOrderStore(peer.Database, scope.Options);
         var now = DateTimeOffset.FromUnixTimeMilliseconds(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()).UtcDateTime;
-        var order = new Order(Guid.NewGuid(), Guid.NewGuid(), null, "Público",
-            new(OrderCategory.Food, "Torta", null, 30, new("Salón", null, null, null, null), DeliveryPreference.Now, null),
-            Order.V1Currency, OrderStatus.Published, now, now, null);
-        var creation = new OrderCreation(order, Guid.NewGuid(), "fixture");
+        var creation = NewCancellationCreation(Guid.NewGuid(), now);
+        var order = creation.Order;
+        await scope.Users.InsertOneAsync(new UserDocument(order.OwnerId, "Fixture", $"{order.OwnerId:N}@example.test", "fixture",
+            Enver.API.Features.Authentication.Core.UserStatus.Active, now, now));
         using var first = new RequestBudget(10000, default);
         using var second = new RequestBudget(10000, default);
         // Ejecutar el DDL inicial antes de medir la carrera de escrituras de negocio.
         foreach (var store in new[] { a, b })
-            Assert.Equal(OrderStoreStatus.Confirmed, (await store.InsertAsync(creation with
-                { Order = order with { Id = Guid.NewGuid() }, IdempotencyKey = Guid.NewGuid() }, first)).Status);
+        {
+            var prepared = await store.InsertAsync(creation with
+                { Order = order with { Id = Guid.NewGuid() }, IdempotencyKey = Guid.NewGuid() }, first);
+            output.WriteLine($"Cancellation setup insert: {prepared.Status}");
+            Assert.Equal(OrderStoreStatus.Confirmed, prepared.Status);
+        }
         var inserts = await Task.WhenAll(a.InsertAsync(creation, first), b.InsertAsync(creation with { Order = order with { Id = Guid.NewGuid() } }, second));
-        var winner = Assert.Single(inserts, x => x.Status == OrderStoreStatus.Confirmed).Value!;
+        output.WriteLine($"Concurrent inserts: {inserts[0].Status}/{inserts[1].Status}");
+        Assert.Single(inserts, x => x.Status == OrderStoreStatus.Confirmed);
         Assert.Single(inserts, x => x.Status == OrderStoreStatus.Duplicate);
-        var results = await Task.WhenAll(a.CancelPublishedAsync(winner.Id, winner.OwnerId, now.AddMilliseconds(1), first),
-            b.CancelPublishedAsync(winner.Id, winner.OwnerId, now.AddMilliseconds(2), second));
-        var changed = Assert.Single(results, x => x.Status == OrderStoreStatus.Confirmed).Value!;
-        Assert.Single(results, x => x.Status == OrderStoreStatus.Missing);
-        Assert.Equal(OrderStatus.Cancelled, changed.Status);
-        Assert.Equal(changed.UpdatedAt, changed.CancelledAt);
-        Assert.Equal(changed, (await b.FindOwnedAsync(winner.Id, winner.OwnerId, second)).Value);
 
         // Simular ACK perdido al llamar al servicio: Mongo sí confirmó el primer insert.
         var uncertain = new LoseFirstInsertAck(a);
         var account = Mongo024IntegrationScope.User();
+        await scope.Users.InsertOneAsync(UserDocument.FromUser(account));
         var service = new OrderService(scope.Store, new MongoUserProfileStore(scope.Database, scope.Options), uncertain, TimeProvider.System,
             new OrderMediaService(new MongoMediaReservationStore(scope.Database, scope.Options), new MongoMediaFixture(), TimeProvider.System));
         var key = Guid.NewGuid();
@@ -247,6 +427,11 @@ public sealed class OrdersIntegrationTests(AuthenticationDependenciesFixture fix
         Assert.Equal(OrderOutcome.Ok, (await service.CreateAsync(account, key, order.Draft, retryBudget)).Outcome);
         Assert.Equal(1, uncertain.InsertAttempts);
     });
+
+    private static OrderCreation NewCancellationCreation(Guid owner, DateTime now) => new(
+        new Order(Guid.NewGuid(), owner, null, "Público",
+            new(OrderCategory.Food, "Torta", null, 30, new("Salón", null, null, null, null), DeliveryPreference.Now, null),
+            Order.V1Currency, OrderStatus.Published, now, now, null), Guid.NewGuid(), "fixture");
 
     private sealed class LoseFirstInsertAck(IOrderStore store) : IOrderStore
     {
