@@ -1,4 +1,5 @@
 using Enver.API.Features.Media;
+using Enver.API.Features.Authentication.Core;
 using Enver.API.Http;
 using Enver.API.Infrastructure.MongoDB;
 using Enver.Testing;
@@ -41,6 +42,7 @@ public sealed class MediaReservationTests(AuthenticationDependenciesFixture fixt
         Assert.Contains(await indexes.ToListAsync(), x => x["name"].AsString == "quota_expiry" && x["expireAfterSeconds"].ToInt64() == 0);
 
         using var reservationBudget = new RequestBudget(8000, default);
+        await scope.Users.InsertOneAsync(new UserDocument(owner, "Fixture", $"{owner:N}@example.test", "fixture", UserStatus.Active, now, now));
         var id = Guid.NewGuid();
         var key = $"staging/orders/{owner:D}/{id:D}.png";
         Assert.True(await a.ReserveAsync(new(id, owner, key, "image/png", MediaStatus.Pending, now, now.AddSeconds(300)), reservationBudget));

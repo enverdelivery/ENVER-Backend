@@ -467,6 +467,8 @@ public sealed class RescuerEnrollmentIntegrationTests(AuthenticationDependencies
 
         var now = DateTimeOffset.FromUnixTimeMilliseconds(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()).UtcDateTime;
         var first = new EnrollmentDecision(Guid.NewGuid(), id, Rules, Policy, now);
+        await scope.Users.InsertOneAsync(new UserDocument(id, "Fixture", $"{id:N}@example.test", "fixture",
+            Enver.API.Features.Authentication.Core.UserStatus.Active, now, now));
         var revoke = new EligibilityTransition(Guid.NewGuid(), id, GrantStatus.Enabled, 1, "test.actor", Policy, "test.reason", now.AddMilliseconds(1));
         Assert.Equal(GrantWriteStatus.Conflict, await writer.TransitionAsync(revoke, setup));
 
@@ -505,6 +507,8 @@ public sealed class RescuerEnrollmentIntegrationTests(AuthenticationDependencies
         }
         else
         {
+            await scope.Users.InsertOneAsync(new UserDocument(ack.UserId, "Fixture", $"{ack.UserId:N}@example.test", "fixture",
+                Enver.API.Features.Authentication.Core.UserStatus.Active, now, now));
             Assert.Equal(GrantWriteStatus.Unavailable, await reader.InsertAsync(ack, cancelled));
             Assert.True(committed.IsCancellationRequested);
             Assert.Equal(GrantWriteStatus.Reconciled, await writer.InsertAsync(ack, setup));

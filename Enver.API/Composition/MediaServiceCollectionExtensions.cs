@@ -27,8 +27,10 @@ internal static class MediaServiceCollectionExtensions
         services.AddSingleton<IMediaReservationStore>(sp => sp.GetRequiredService<MongoMediaReservationStore>());
         services.AddSingleton<IOrderMediaReservations>(sp => sp.GetRequiredService<MongoMediaReservationStore>());
         services.AddSingleton<IMediaSigningCredentials, InstanceRoleMediaSigningCredentials>();
-        services.AddSingleton<IMediaUploadSigner, S3MediaUploadSigner>();
         services.AddSingleton<IOrderMediaStorage, S3OrderMediaStorage>();
+        services.AddSingleton<IManagedMediaStorage, S3OrderMediaStorage>();
+        services.AddSingleton<IManagedMediaWrites>(sp => sp.GetRequiredService<MongoMediaReservationStore>());
+        services.AddScoped<ManagedMediaUpload>();
         services.AddScoped<OrderMediaService>();
         services.AddSingleton(TimeProvider.System);
         services.AddScoped<MediaPresignService>();

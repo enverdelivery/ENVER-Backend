@@ -47,7 +47,7 @@ public sealed class PasswordRehashCoordinator(IUserStore users, IPasswordService
         var check = passwords.Verify(current, secret, budget);
         if (budget.Cause != BudgetCancellationCause.None || check == PasswordVerificationStatus.Unavailable)
             return new(PasswordRehashStatus.Unavailable, raceLost: true);
-        if (current.Status == UserStatus.Disabled || check == PasswordVerificationStatus.Failed)
+        if (current.Status != UserStatus.Active || check == PasswordVerificationStatus.Failed)
             return new(PasswordRehashStatus.Rejected, raceLost: true);
         return new(check == PasswordVerificationStatus.Success ? PasswordRehashStatus.Verified : PasswordRehashStatus.Unavailable,
             raceLost: true); // SuccessRehashNeeded otra vez: 503 conservador, jamás un segundo CAS.

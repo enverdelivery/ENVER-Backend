@@ -19,6 +19,7 @@ internal sealed class MongoOrderRewardStore(IMongoDatabase database, MongoDbOpti
     private readonly IMongoCollection<BsonDocument> receipts = database.GetCollection<BsonDocument>(ReceiptsCollection)
         .WithReadPreference(ReadPreference.Primary).WithReadConcern(ReadConcern.Majority).WithWriteConcern(Durable);
     private volatile bool prepared;
+    private readonly MongoAccountWriteBoundary boundary = new(database, options);
 
     public async Task<bool> PrepareAsync(RequestBudget budget)
     {
@@ -108,6 +109,8 @@ internal sealed class MongoOrderRewardStore(IMongoDatabase database, MongoDbOpti
                             continue;
                         }
 
+                        if (!await boundary.TouchAsync(session, [actor], phase.Token))
+                            return new(OrderRewardStoreStatus.Unavailable); // Dispose aborts the uncommitted amount change.
                         result = new(OrderRewardStoreStatus.Applied, updated.ToOrder());
                         await receipts.InsertOneAsync(session, new BsonDocument
                         {

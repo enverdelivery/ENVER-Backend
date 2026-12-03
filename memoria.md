@@ -1,5 +1,39 @@
 # Memoria de ENVER Backend
 
+## Inicio local de Spec 014 — Eliminación de cuenta
+
+Sobre `8a273b7` (29 rutas previas), [Spec 014](specs/014-account-deletion/spec.md) adopta DELETE síncrono, `204` sólo tras purge completo. El primer bloque registra la ruta, comprueba entregas activas en ambos roles y prepara la etapa Mongo privada (perfil, pago y elegibilidad). Sin proveedor completo, una solicitud admisible recibe `503` sin ejecutar escrituras. Pendientes guardas transaccionales, historial y Media; sin habilitación operativa.
+
+Bloque 2 parcial: se implementó la frontera transaccional de cuenta para Accept y escritores Mongo seleccionados, y el rechazo por sujeto bloqueado/ausente después de verificar revocación por JWT. `DeletionLocked` distingue cierre de inhabilitación sin agregar campos BSON. El host normal no inicia el bloqueo desde HTTP ni registra purge. Evidencia focal 18/18; la regresión amplia inicial tuvo fallos. Véanse pendientes de [tareas 014](specs/014-account-deletion/task.md). Sin habilitación operativa.
+
+Estabilización 014 parcial: reconciliación del commit incierto del bloqueo con una lectura linealizable, sin repetir la escritura; reintento del DELETE exacto sólo con JWT vigente/no revocado tras bloqueo. Matriz local de integración 38/42, sin cierre de regresión ni activación del purge. Detalle en [tareas 014](specs/014-account-deletion/task.md).
+
+Cierre del gate local de regresión 014 (2026-12-03): Mongo Health 10/10, preparación de Cancel 10/10, carrera de Cancel 5/5, Delivery Accept vs Accept 5/5 y Delivery aislado 3/3. Matriz focalizada Integration 67/67; T-DELACC-004 y T-DELACC-005 en PASS local. El fallo histórico de preparación de Delivery no reapareció y no se acreditó su causa. [Detalle y TRX](specs/014-account-deletion/task.md). Spec 014 no está completa: 002/003 y las condiciones pendientes de adjuntos y visibilidad no se dan por resueltas. No se ejecutaron 008/009/010; purge real y `204` real siguen deshabilitados.
+
+Incremento Mongo 014: la etapa privada desconectada exige transacción activa y cuenta `DeletionLocked`. Se verificaron en Mongo local el rechazo sin bloqueo, el borrado por sujeto de perfil/pago/grant/eventos, la repetición sin datos y la conservación de ambas cuentas. Regresión focalizada 50/50 (`014-mongo-private-20261203-092911.trx`). T-DELACC-009 queda sin iniciar hasta aclarar su dependencia de 007 en [task.md](specs/014-account-deletion/task.md). Sin cambios a la composición del DELETE, sin Media/S3 y sin habilitar purge ni `204` real.
+
+Dependencia 009/007 aclarada por el responsable: 009 puede implementarse y validarse como etapa aislada; 007 sigue siendo requisito para orquestarla desde el DELETE público. 009 pasó localmente con regresión focalizada 38/38 (`014-shared-purge-20261203-093629.trx`). Conserva el historial compartido, separa los candidatos Media y no cambia reservas ni S3. El inventario de referencias retiradas debe conservarse entre intentos al integrar 007/010; no se reconstruye al repetir Mongo. Sin DI ni habilitación del purge o `204` real.
+
+Dependencia 010/007 aclarada por el responsable: 010 puede implementarse y probarse como etapa aislada; 007 sigue siendo requisito de orquestación HTTP. 010 pasó localmente con doble versionado (Unit 16/16, Integration 22/22). Preserva referencias supervivientes y cuotas antiabuso con TTL; confirma ausencia completa antes de retirar la reserva. 007 debe garantizar drenaje y conservar el plan para reintentos. Estado del versionado real desconocido; el adaptador S3 actual no demuestra ausencia histórica. Sin AWS, DI, purge real ni `204`.
+
+007 parcial: coordinador síncrono aislado con checkpoint Mongo atómico para 008/009 y plan Media; el commit incierto requiere evidencia positiva antes de 010. Regresión local 77/77, incluidos siete escenarios del coordinador (`014-orchestration-20261203-095313.trx`). No se conectó a HTTP: el bloqueo no acredita drenaje de Media en producción y el adaptador actual no demuestra ausencia de versiones. No se elimina `users` ni se habilita `204` real.
+
+007 sigue parcial: la escritura de reservas se acopló a la frontera Mongo y se añadió una lectura linealizable antes de promover y antes de aceptar el objeto final. El staging de un POST anterior sigue inventariado pero no se publica tras el lock. El adaptador S3 ahora pagina y borra versiones por clave exacta; no se validó contra AWS. Sin prueba de cierre físico de operaciones ya enviadas, se conserva el plan y no se limpia ni se habilita `204`.
+
+007 — escrituras en vuelo: el copy gestionado por ENVER registra el intento en la reserva antes del despacho. Una respuesta terminal confirmada permite reintentar el cleanup; un resultado desconocido sigue bloqueándolo. La expiración del POST se verifica sin esperar y no acredita el cierre de una petición ya aceptada. El borrado físico aún requiere evidencia de ese cierre; el DELETE público no se conectó y no se inició 011. [Inventario y barreras](specs/014-account-deletion/task.md).
+
+014/007 — cambio local autorizado: se conserva la reserva V1 y se reemplaza la escritura directa por PUT autenticado y rastreado por ENVER. Se retiró el firmante POST del registro activo. Mongo bloquea PUT/copy nuevos tras el lock; un PUT incierto sólo se reconcilia con una versión exacta y la marca del intento. Para legado, el vencimiento no prueba que terminaron las escrituras aceptadas; la evidencia de migración sigue siendo previa a cualquier habilitación. Detalle en [tareas 014](specs/014-account-deletion/task.md).
+
+014/007 — gate dirigido del fallo histórico Accept/lock: setup y lógica 5/5. La nueva matriz quedó Unit 55/55, Security 9/9, Integration 31/32; el fallo fue `MongoConnectionException` en `createIndexes` antes de persistir el pedido, en la variante que intenta bloquear al dueño. El backend local no emite nuevas firmas POST directas; retiro de instancias antiguas y cierre runtime legacy quedan como gates externos. 007 sigue PARTIAL por la matriz; sin cambios de producción, AWS, `204` ni 011. [Evidencia](specs/014-account-deletion/task.md).
+
+014/007 — PASS local: variante exacta del dueño confirmada en aislamiento, setup 10/10, carrera 5/5 y matriz 96/96. Dos inicializaciones exitosas, una por instancia de `MongoOrderStore`; sin reproducir la excepción previa ni cambiar producción. Retiro local del POST legacy acreditado. Este gate no desplegó ni habilitó el purge HTTP o el `204` real. [Evidencia](specs/014-account-deletion/task.md).
+
+014 — preparación de candidata: **PASS administrativo** para validación del bucket de Media, IAM (PUT administrado y purge versionado) e inventario EC2/ECR actual, por revisión manual de AWS Console de una persona administrativa autorizada. No se hicieron llamadas AWS desde el agente. A/B siguen en el digest anterior informado; la nueva candidata no se desplegó. La barrera runtime legacy y 011 siguen pendientes, y el `204` real permanece deshabilitado. [Evidencia](specs/014-account-deletion/task.md).
+
+El gate local de candidata quedó **PARTIAL**: Release limpio, Unit 55/55, Security 85/85 e Integration 82/83. Reapareció un timeout de conexión Mongo durante `createIndexes` en el setup, antes de la carrera Accept vs. bloqueo. Sin staging, commit ni candidata publicable. [Resultados](specs/014-account-deletion/task.md).
+
+Revalidación posterior: **PASS local**. Salud, DDL y setup 10/10 cada uno; carrera 5/5; misma matriz 223/223, Release sin errores ni advertencias. No se reprodujo el timeout y su causa sigue sin confirmarse. Instrumentación de harness únicamente; no se inició 011, no se habilitó el `204` real ni se ejecutó push o despliegue. [Evidencia](specs/014-account-deletion/task.md).
+
 ## Inventario V1 de la rama integrada
 
 **29 endpoints V1:** 21 base + 3 de Spec 011 + 4 de Spec 012 + 1 de Spec 013. El fix posterior de 012 no añade rutas. Este inventario corresponde a la rama del PR #30 sincronizada con `develop`, no a un despliegue.

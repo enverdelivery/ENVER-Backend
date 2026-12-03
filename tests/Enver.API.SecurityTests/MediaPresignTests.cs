@@ -16,6 +16,18 @@ namespace Enver.API.SecurityTests;
 public sealed partial class TokenValidationTests
 {
     [Fact]
+    public void Media_composition_does_not_register_a_direct_write_signer()
+    {
+        var services = new ServiceCollection();
+        Enver.API.Composition.MediaServiceCollectionExtensions.AddMedia(services,
+            new Microsoft.Extensions.Configuration.ConfigurationBuilder().Build());
+        Assert.DoesNotContain(services, descriptor => descriptor.ServiceType == typeof(IMediaUploadSigner) ||
+            descriptor.ImplementationType == typeof(Enver.API.Infrastructure.Aws.S3MediaUploadSigner));
+        Assert.Contains(services, descriptor => descriptor.ServiceType == typeof(IManagedMediaStorage));
+        Assert.Contains(services, descriptor => descriptor.ServiceType == typeof(ManagedMediaUpload));
+    }
+
+    [Fact]
     public void Media_event_sink_does_not_render_invalid_trace_or_arbitrary_fields()
     {
         const string safeTrace = "0123456789abcdef0123456789abcdef";
@@ -87,11 +99,11 @@ public sealed partial class TokenValidationTests
         Assert.Null(fixture.Last);
         Assert.Equal(0, fixture.Signs);
 
-        // Authenticated path is in TestServer with an in-memory signer; no AWS request or upload.
+        // Reservation no longer invokes the legacy signer.
         var jwt = host.Issuer.Issue(user.Id).AccessToken!;
         using var success = await Send(token: jwt);
         Assert.Equal(201, (int)success.StatusCode);
-        Assert.Equal(1, fixture.Signs);
+        Assert.Equal(0, fixture.Signs);
         Assert.NotNull(fixture.Last);
         Assert.Equal(prefix + trace, Assert.Single(Events()));
         var output = logs.ToString();
@@ -144,6 +156,9 @@ public sealed partial class TokenValidationTests
         await Problem(413, jwt, new string(' ', 4097));
         await Problem(415, jwt, jpeg.Replace("image/jpeg", "image/gif"));
         Assert.Equal(0, fake.Signs);
+        using (var anonymousUpload = await host.SendAsync(null, $"/api/v1/media/{Guid.NewGuid():D}/upload", HttpMethod.Put,
+            new ByteArrayContent([1])))
+            await host.AssertProblemAsync(anonymousUpload, 401, "");
         Guid? previous = null;
         foreach (var (mime, extension) in new[] { ("image/jpeg", "jpg"), ("image/png", "png") })
         {
@@ -155,25 +170,27 @@ public sealed partial class TokenValidationTests
             var id = body.GetProperty("mediaId").GetGuid();
             Assert.NotEqual(previous, id);
             previous = id;
-            Assert.Equal(5, body.EnumerateObject().Count());
+            Assert.Equal(new[] { "expiresIn", "imageUrl", "mediaId", "uploadMethod", "uploadUrl" },
+                body.EnumerateObject().Select(property => property.Name).Order(StringComparer.Ordinal).ToArray());
             Assert.Equal(300, body.GetProperty("expiresIn").GetInt32());
             Assert.Equal(JsonValueKind.Null, body.GetProperty("imageUrl").ValueKind);
-            var fields = body.GetProperty("uploadFields");
-            Assert.Equal(2, fields.EnumerateObject().Count());
-            Assert.Equal(mime, fields.GetProperty("Content-Type").GetString());
-            Assert.Equal($"staging/orders/{user.Id:D}/{id:D}.{extension}", fields.GetProperty("key").GetString());
+            Assert.False(body.TryGetProperty("uploadFields", out _));
+            Assert.Equal("PUT", body.GetProperty("uploadMethod").GetString());
+            Assert.Equal($"/api/v1/media/{id:D}/upload", body.GetProperty("uploadUrl").GetString());
+            Assert.Equal($"staging/orders/{user.Id:D}/{id:D}.{extension}", fake.Last!.ObjectKey);
+            Assert.True(fake.Last.Managed);
             Assert.Equal(user.Id, fake.Last!.OwnerId);
             Assert.Equal(MediaStatus.Pending, fake.Last.Status);
         }
         fake.Exceeded = true;
         await Problem(429, jwt, jpeg);
-        Assert.Equal(2, fake.Signs);
+        Assert.Equal(0, fake.Signs);
         fake.Exceeded = false;
         fake.Unavailable = true;
         await Problem(503, jwt, jpeg);
         host.Store.Status = TokenRevocationReadStatus.Revoked;
         await Problem(401, jwt, jpeg);
-        Assert.Equal(3, fake.Signs);
+        Assert.Equal(0, fake.Signs);
 
         Task<HttpResponseMessage> Send(string? token, string body) => host.SendAsync(token, "/api/v1/media/presign", HttpMethod.Post,
             new StringContent(body, Encoding.UTF8, "application/json"));
@@ -199,7 +216,7 @@ public sealed partial class TokenValidationTests
         public Task<QuotaOutcome> ChargeAsync(Guid owner, DateTime start, DateTime end, int limit, RequestBudget budget) =>
             Task.FromResult(Exceeded ? QuotaOutcome.Exceeded : QuotaOutcome.Granted);
         public Task<bool> ReserveAsync(MediaReservation reservation, RequestBudget budget)
-        { Last = reservation; return Task.FromResult(true); }
+        { Last = reservation; return Task.FromResult(!Unavailable); }
         public Task<SignedMediaUpload?> SignAsync(MediaReservation reservation, CancellationToken token)
         {
             Signs++;

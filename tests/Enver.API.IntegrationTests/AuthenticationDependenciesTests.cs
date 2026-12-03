@@ -1,10 +1,22 @@
 using Enver.Testing;
+using Xunit.Abstractions;
 
 namespace Enver.API.IntegrationTests;
 
 [Collection(AuthenticationDependenciesCollection.Name)]
-public sealed class AuthenticationDependenciesTests(AuthenticationDependenciesFixture dependencies)
+public sealed class AuthenticationDependenciesTests(AuthenticationDependenciesFixture dependencies, ITestOutputHelper output)
 {
+    [Fact]
+    public async Task Mongo_health_completes_ten_round_trips_in_one_fixture()
+    {
+        for (var iteration = 1; iteration <= 10; iteration++)
+        {
+            output.WriteLine($"Mongo health {iteration}/10: START");
+            await dependencies.VerifyMongoHealthIterationAsync();
+            output.WriteLine($"Mongo health {iteration}/10: PASS");
+        }
+    }
+
     [Fact]
     public async Task Mongo_and_Redis_dependencies_are_real_isolated_and_cleaned_without_global_deletion()
     {

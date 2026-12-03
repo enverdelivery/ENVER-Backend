@@ -25,6 +25,8 @@ internal sealed class InstanceRoleMediaSigningCredentials(IOptions<MediaOptions>
     public void Dispose() { if (provider.IsValueCreated) provider.Value?.Dispose(); }
 }
 
+// Legacy write path, not deletion-safe. Not registered in the API; retained for the
+// historical policy contract tests while old grants are handled by the migration fence.
 public sealed class S3MediaUploadSigner(IOptions<MediaOptions> options, IMediaSigningCredentials credentials) : IMediaUploadSigner
 {
     public static CreatePresignedPostRequest BuildRequest(MediaReservation reservation, string bucket) => new()

@@ -18,6 +18,7 @@ public sealed class MongoRescuerEligibilityStore(IMongoDatabase database, MongoD
     private readonly IMongoCollection<BsonDocument> events = database.GetCollection<BsonDocument>(Events)
         .WithReadPreference(ReadPreference.Primary).WithReadConcern(ReadConcern.Linearizable).WithWriteConcern(Durable);
     private volatile bool prepared;
+    private readonly MongoAccountWriteBoundary boundary = new(database, options);
 
     // Explicit setup for opt-in enrollment; the default composition does not run this DDL.
     public async Task PrepareAsync(RequestBudget budget)
@@ -52,6 +53,7 @@ public sealed class MongoRescuerEligibilityStore(IMongoDatabase database, MongoD
         var row = RescuerEligibilityDocument.Create(decision);
         return WriteAsync(RescuerEligibilityEventDocument.Create(decision), async (session, token) =>
         {
+            if (!await boundary.TouchAsync(session, [decision.UserId], token)) return false;
             await grants.InsertOneAsync(session, row, cancellationToken: token);
             return true;
         }, budget);
@@ -69,6 +71,7 @@ public sealed class MongoRescuerEligibilityStore(IMongoDatabase database, MongoD
         var next = decision.ExpectedStatus == GrantStatus.Enabled ? GrantStatus.Revoked : GrantStatus.Enabled;
         return WriteAsync(RescuerEligibilityEventDocument.Create(decision, next), async (session, token) =>
         {
+            if (!await boundary.TouchAsync(session, [decision.UserId], token)) return false;
             var filters = Builders<BsonDocument>.Filter;
             var filter = filters.Eq("_id", Uuid(decision.UserId)) &
                 filters.Eq("status", Status(decision.ExpectedStatus)) & filters.Eq("revision", decision.ExpectedRevision);

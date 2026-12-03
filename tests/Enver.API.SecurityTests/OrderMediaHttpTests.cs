@@ -178,6 +178,11 @@ public sealed partial class TokenValidationTests
         public readonly Dictionary<(Guid, Guid), OrderCreation> Orders = [];
         public int Copies, Heads, Signs;
         public bool DropCopy, FailInsert, LoseInsertReply, MaskMissingFinalAsForbidden, FailReadSigning;
+        public Task<MediaLookup> CheckActiveOwnerAsync(Guid owner, RequestBudget budget) =>
+            Task.FromResult(accounts.Any(u => u.Id == owner && u.Status == UserStatus.Active) ? MediaLookup.Found : MediaLookup.AccessDenied);
+        public Task<bool> StartCopyAsync(Guid owner, Guid mediaId, Guid attempt, DateTime startedAt, RequestBudget budget) => Task.FromResult(true);
+        public Task FinishCopyAsync(Guid owner, Guid mediaId, Guid attempt, MediaCopyOutcome outcome, RequestBudget budget) => Task.CompletedTask;
+
         public ValueTask<UserReadResult> FindByIdAsync(Guid id, RequestBudget budget) => ValueTask.FromResult(accounts.SingleOrDefault(u => u.Id == id) is { } user
             ? new UserReadResult(UserReadStatus.Found, user) : new(UserReadStatus.NotFound));
         public ValueTask<UserReadResult> FindByNormalizedEmailAsync(string email, RequestBudget budget) => throw new NotSupportedException();
@@ -196,11 +201,12 @@ public sealed partial class TokenValidationTests
             var missing = MaskMissingFinalAsForbidden && key.StartsWith("orders/", StringComparison.Ordinal) ? MediaLookup.AccessDenied : MediaLookup.Missing;
             return Task.FromResult(Objects.TryGetValue(key, out var obj) ? (MediaLookup.Found, (MediaObject?)obj) : (missing, null));
         }
-        public Task CopyIfAbsentAsync(string source, string target, MediaObject verified, string attachment, CancellationToken token)
+        public Task<MediaCopyOutcome> CopyIfAbsentAsync(string source, string target, MediaObject verified, string attachment, CancellationToken token)
         {
             if (DropCopy) DropCopy = false;
-            else if (Objects.GetValueOrDefault(source) == verified && Objects.TryAdd(target, verified with { Attachment = attachment })) Copies++;
-            return Task.CompletedTask;
+            else if (Objects.GetValueOrDefault(source) == verified && Objects.TryAdd(target, verified with { Attachment = attachment }))
+            { Copies++; return Task.FromResult(MediaCopyOutcome.Completed); }
+            return Task.FromResult(MediaCopyOutcome.Rejected);
         }
         public Task<IReadOnlyDictionary<string, string>?> SignReadsAsync(IReadOnlyList<string> keys, CancellationToken token)
         {

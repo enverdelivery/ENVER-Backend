@@ -397,13 +397,15 @@ public sealed class ReportIntegrationTests(AuthenticationDependenciesFixture fix
             Task.FromResult<(MediaLookup, MediaObject?)>(Objects.TryGetValue(key, out var value)
                 ? (MediaLookup.Found, value) : (MediaLookup.Missing, null));
 
-        public async Task CopyIfAbsentAsync(string source, string target, MediaObject verified, string attachment, CancellationToken token)
+        public async Task<MediaCopyOutcome> CopyIfAbsentAsync(string source, string target, MediaObject verified, string attachment, CancellationToken token)
         {
             if (Objects.GetValueOrDefault(source) == verified && Objects.TryAdd(target, verified with { Attachment = attachment }))
             {
                 Copies++;
                 if (AfterCopy is { } after) await after().WaitAsync(token);
+                return MediaCopyOutcome.Completed;
             }
+            return MediaCopyOutcome.Rejected;
         }
 
         public Task<IReadOnlyDictionary<string, string>?> SignReadsAsync(IReadOnlyList<string> keys, CancellationToken token)

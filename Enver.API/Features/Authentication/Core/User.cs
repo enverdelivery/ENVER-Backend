@@ -14,7 +14,7 @@ public sealed class User
         ArgumentNullException.ThrowIfNull(fullName);
         ArgumentNullException.ThrowIfNull(normalizedEmail);
         ArgumentNullException.ThrowIfNull(passwordHash);
-        if (status is not (UserStatus.Active or UserStatus.Disabled))
+        if (status is not (UserStatus.Active or UserStatus.Disabled or UserStatus.DeletionLocked))
         {
             throw new ArgumentOutOfRangeException(nameof(status), "Estado de usuario incompatible.");
         }

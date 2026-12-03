@@ -8,16 +8,20 @@ namespace Enver.API.Features.Media;
 public interface IOrderMediaReservations
 {
     Task<(MediaLookup Status, MediaReservation? Reservation)> FindOwnedAsync(Guid mediaId, Guid owner, RequestBudget budget);
+    Task<MediaLookup> CheckActiveOwnerAsync(Guid owner, RequestBudget budget);
+    Task<bool> StartCopyAsync(Guid owner, Guid mediaId, Guid attempt, DateTime startedAt, RequestBudget budget);
+    Task FinishCopyAsync(Guid owner, Guid mediaId, Guid attempt, MediaCopyOutcome outcome, RequestBudget budget);
 }
 
 public enum MediaLookup { Found, Missing, AccessDenied, Unavailable }
 public enum MediaAttachment { Ready, NotFound, NotUsable, Unavailable }
+public enum MediaCopyOutcome { Unknown, Completed, Rejected }
 public sealed record MediaObject(string ContentType, long Size, string? ETag, string? VersionId, string? Attachment);
 
 public interface IOrderMediaStorage
 {
     Task<(MediaLookup Status, MediaObject? Object)> HeadAsync(string key, CancellationToken token);
-    Task CopyIfAbsentAsync(string source, string target, MediaObject verified, string attachment, CancellationToken token);
+    Task<MediaCopyOutcome> CopyIfAbsentAsync(string source, string target, MediaObject verified, string attachment, CancellationToken token);
     Task<IReadOnlyDictionary<string, string>?> SignReadsAsync(IReadOnlyList<string> keys, CancellationToken token);
 }
 
@@ -38,14 +42,15 @@ public sealed class OrderMediaService(IOrderMediaReservations reservations, IOrd
         var mime = reservation.ContentType;
         var ext = MediaPresignService.Extension(mime);
         if (reservation.Status != MediaStatus.Pending || ext is null ||
-            reservation.ObjectKey != $"staging/orders/{owner:D}/{mediaId:D}.{ext}" ||
+            reservation.ObjectKey != StagingKey(owner, mediaId, ext) ||
             reservation.CreatedAt >= reservation.UploadExpiresAt || reservation.CreatedAt > clock.GetUtcNow().UtcDateTime)
             return MediaAttachment.NotUsable;
 
         var final = FinalKey(mediaId);
         var (finalStatus, existing) = await storage.HeadAsync(final, budget.Token);
         if (budget.Cause != BudgetCancellationCause.None) return MediaAttachment.Unavailable;
-        if (finalStatus == MediaLookup.Found) return CheckFinal(existing);
+        if (finalStatus == MediaLookup.Found)
+            return await AccountRejectionAsync() ?? CheckFinal(existing);
         if (finalStatus == MediaLookup.Unavailable) return MediaAttachment.Unavailable;
         if (clock.GetUtcNow().UtcDateTime >= reservation.UploadExpiresAt)
             return finalStatus == MediaLookup.AccessDenied ? MediaAttachment.Unavailable : MediaAttachment.NotUsable;
@@ -59,10 +64,27 @@ public sealed class OrderMediaService(IOrderMediaReservations reservations, IOrd
         if (!ValidImage(source, mime) || string.IsNullOrWhiteSpace(source.ETag) ||
             clock.GetUtcNow().UtcDateTime >= reservation.UploadExpiresAt) return MediaAttachment.NotUsable;
 
-        await storage.CopyIfAbsentAsync(reservation.ObjectKey, final, source, marker, budget.Token);
+        if (await AccountRejectionAsync() is { } rejection) return rejection;
+        var attempt = Guid.NewGuid();
+        var startedAt = clock.GetUtcNow().UtcDateTime;
+        if (startedAt >= reservation.UploadExpiresAt) return MediaAttachment.NotUsable;
+        if (!await reservations.StartCopyAsync(owner, mediaId, attempt, startedAt, budget))
+            return await AccountRejectionAsync() ?? MediaAttachment.Unavailable;
+        // The persisted started state must precede dispatch. Cancellation after dispatch is not
+        // proof of rejection. A lost ACK also leaves the attempt unresolved across processes.
+        var outcome = await storage.CopyIfAbsentAsync(reservation.ObjectKey, final, source, marker, budget.Token);
+        if (outcome is MediaCopyOutcome.Completed or MediaCopyOutcome.Rejected)
+            await reservations.FinishCopyAsync(owner, mediaId, attempt, outcome, budget);
         var (confirmedStatus, confirmed) = await storage.HeadAsync(final, budget.Token);
         return budget.Cause == BudgetCancellationCause.None && confirmedStatus == MediaLookup.Found
-            ? CheckFinal(confirmed) : MediaAttachment.Unavailable;
+            ? await AccountRejectionAsync() ?? CheckFinal(confirmed) : MediaAttachment.Unavailable;
+
+        async Task<MediaAttachment?> AccountRejectionAsync() => (await reservations.CheckActiveOwnerAsync(owner, budget)) switch
+        {
+            MediaLookup.Found when budget.Cause == BudgetCancellationCause.None => null,
+            MediaLookup.AccessDenied or MediaLookup.Missing => MediaAttachment.NotUsable,
+            _ => MediaAttachment.Unavailable
+        };
 
         MediaAttachment CheckFinal(MediaObject? obj) => obj is not null && ValidImage(obj, mime) && obj.Attachment == marker
             ? MediaAttachment.Ready : MediaAttachment.NotUsable;
@@ -87,4 +109,5 @@ public sealed class OrderMediaService(IOrderMediaReservations reservations, IOrd
 
     private static bool ValidImage(MediaObject obj, string mime) => obj.ContentType == mime && obj.Size is >= 1 and <= MediaPresignService.MaxFileBytes;
     internal static string FinalKey(Guid id) => $"orders/{id:D}";
+    internal static string StagingKey(Guid owner, Guid id, string extension) => $"staging/orders/{owner:D}/{id:D}.{extension}";
 }

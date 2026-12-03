@@ -1,41 +1,41 @@
 # Especificación 014 — Eliminación de cuenta y purga de datos personales
 
-**v0.1.0 · Borrador para revisión · Solo diseño.** [Constitución](../../.specify/memory/constitution.md). Complejidad media-alta (7/10). Diseño local no equivale a autorización de datos/infraestructura ni habilitación.
+**v0.2.0 · Contrato síncrono aprobado; implementación incremental local.** [Constitución](../../.specify/memory/constitution.md). No autoriza habilitación ni acceso DEV.
 
 ## 1. Propósito, alcance y actores — DELACC-01
 
 - **Observado:** `PerfilScreen.kt:799–821,953–1001` y `EliminarCuentaLogic.kt:45–101` tienen confirmación y un retorno honesto «no disponible»; `SecurityEliminarCuentaTest.kt` (FT-09 T-D3) verifica que no finja borrar. FT-09 independiente no disponible; FT-05 base sólo presenta Perfil. `UsersController.cs` no tiene DELETE. Logout 002 sólo revoca el token y no es borrado.
 - **Confirmado:** el titular elimina su cuenta; purge híbrido: borrar datos exclusivos y desidentificar historial compartido sin quitarlo a la contraparte. No recuperar contraseña, cancelar pedidos asignados, gestionar disputas, borrar por administración, ofrecer exportación, crear nuevos roles ni introducir plataforma de colas. Sin nuevo endpoint de estado.
-- **Propuesta:** rechazar el inicio mientras tenga entregas en curso **como cualquiera de los dos actores** (`Aceptado`, `En camino`, `Llegué`, `Esperando confirmación`), para no dejar a otro usuario sin una transición posible ni cambiar 007. `Publicado` sin asignado no bloquea. No se cancela ni se fuerza a terminal. Después de la aceptación no hay reapertura, aun ante fallo parcial.
+- **Confirmado:** rechazar el inicio mientras tenga entregas en curso **como cualquiera de los dos actores** (`Aceptado`, `En camino`, `Llegué`, `Esperando confirmación`). `Publicado` sin asignado no bloquea. No se cancela ni se fuerza a terminal.
 
 ## 2. Contrato HTTP y estados — DELACC-02
 
-`DELETE /api/v1/users/me`: sólo Bearer; **cero bytes** incluso en chunked, sin query, UID en path, `Idempotency-Key` ni campos de cliente. Identidad de `ValidatedJwtIdentity.Subject`. Para iniciar, cuenta activa, revocación y autoridad normal confirmadas y token de un Login reciente (`iat` validado, máx. 5 min, tolerancia de reloj ya establecida). Reutilizar Login, no solicitar contraseña en este endpoint. Política separada exacta del DELETE sólo para reconocer una tarea pendiente; nunca acepta token revocado ni permite otra ruta.
+`DELETE /api/v1/users/me`: sólo Bearer; **cero bytes** incluso en chunked, sin query ni selector de cuenta. Identidad de `ValidatedJwtIdentity.Subject`. Requiere cuenta activa, autoridad/revocación normales y Login reciente (`iat` validado, máx. 5 min con tolerancia JWT existente). No recibe contraseña ni usa claves de idempotencia.
 
 | HTTP | Condición / respuesta |
 |---|---|
-| `202` | `{"status":"pending"}` con `no-store`, sin `Location`, ID de job ni ETA. Sólo después de confirmar de forma durable **cierre de acceso + tarea**. El mismo DELETE con token todavía válido/no revocado del mismo sujeto devuelve `202` mientras exista esa tarea, sin recrearla ni exigir un `iat` reciente para reconocerla. No declara purge terminado. |
-| `400` / `413` | `validation_failed` por query/cuerpo inesperado (un byte basta, no parsear JSON); `payload_too_large` si excede límite declarado de transporte. |
+| `204` | Cero bytes y `no-store`, sólo cuando la solicitud confirma todo el purge requerido. |
+| `400` | `validation_failed` por query o cuerpo inesperado (un byte basta; no parsear JSON). |
 | `401` | Auth inválido/vencido/revocado, o sujeto ya eliminado/inexistente. No se distingue «terminó» de «no autenticado» por Internet. |
-| `403` | Cuenta deshabilitada sin borrado en curso o `reauthentication_required` para nuevo inicio con token no reciente. |
+| `403` | Cuenta deshabilitada o `reauthentication_required` si el token no es reciente. |
 | `409` | `active_delivery_conflict`: la cuenta activa tiene entrega no terminal. No enumerar órdenes. No hay cierre parcial en este caso. |
-| `503` | `temporarily_unavailable`: seguridad, Mongo, barrera o aceptación no confirmables. Si se perdió el ACK, reconciliar desde barrera+tarea. Puede haberse aceptado; nunca afirmar que el usuario sigue activo. |
+| `503` | `temporarily_unavailable`: seguridad, dependencias o finalización no confirmables. No confirma borrado ni que la cuenta siga activa. |
 
-`ProblemDetails` incluye `code`, `traceId` y detalle fijo, sin ecos, IDs, nombres, credenciales ni metadatos de dependencia. **No `204`**: S3 y otros stores no participan en la transacción Mongo, y una solicitud con presupuesto de segundos no confirma un purge completo. Fallo del worker posterior a `202`: conserva avance y cierre, reintenta; nunca retorna éxito final al cliente. Tras fin confirmado, todas las sesiones del sujeto permanecen inutilizables; un nuevo registro autorizado usa otro UUID. En Android, al `202` limpiar estado local y mostrar «solicitud aceptada», no «datos eliminados»; ante `503` sólo reconciliar el DELETE con la misma identidad, no probar escrituras de negocio. Un `401` devuelve a Login y no confirma borrado. No se inventa UI de seguimiento de trabajo.
+`ProblemDetails` incluye `code`, `traceId` y detalle fijo, sin ecos ni PII. Sin worker, cola, job ni endpoint de progreso. Las operaciones de purge deben poder repetirse sin recrear datos. Tras el cierre confirmado, los JWT del sujeto no son utilizables; un nuevo registro usa otro UUID. En integración móvil futura, limpiar estado local tras `204`; un `401` no confirma borrado. El primer bloque no ejecuta purge desde HTTP mientras falten etapas y guardas.
 
 ## 3. Política de datos — DELACC-03
 
 | Store | Dato relacionado observado o identificado como futuro | Acción propuesta |
 |---|---|---|
-| Mongo | `users` (ID, nombre, email normalizado, hash, estado), `userProfiles` (nombre/teléfono/modo); `rescuerPaymentDetails` 012 | Deshabilitar durante aceptación; eliminar perfil y preferencias, documento bancario y por último cuenta/hash/email. Nunca conservar estos datos en el job. |
+| Mongo | `users` (ID, nombre, email normalizado, hash, estado), `userProfiles` (nombre/teléfono/modo); `rescuerPaymentDetails` 012 | Eliminar perfil y preferencias, documento bancario cifrado y, al cerrar, cuenta/hash/email. |
 | Mongo | `rescuerEligibility`, `rescuerEligibilityEvents` por usuario/revisión | Bloquear recreación y borrar grant/eventos privados; no inventar excepción de retención. |
-| Mongo | `orders`, snapshots, `delivery.*.actorId`, location, Media, huellas y claves | Borrar por completo si es propio, `Publicado` o `Cancelado`, nunca asignado, sin marcas ni Rating/mediación/otra relación compartida. Si es compartido conservar entidad e historial mínimo; desidentificar según §4. Ante relación ambigua no destruir; aislar y revisar. |
-| Mongo | `ratings` por pedido/autor/destinatario, `reports` 011 (autor/contraparte, descripción/evidencia), `orderRewardUpdates` 013 | Ratings compartidos: conservar score/relación histórica, limpiar comentario. Reporte exclusivo: borrar; compartido: conservar esqueleto, borrar texto/evidencia con afectación del borrado y anonimizar actor. Borrar recibos de recompensa del titular borrado y de pedidos purgados; no borrar operaciones exclusivas de la contraparte. |
+| Mongo | `orders`, snapshots, `delivery.*.actorId`, location, Media, huellas y claves | Borrar si es propio, `Publicado`, sin asignado ni evidencia de relación compartida. Las relaciones compartidas conservan historial mínimo según §4. No borrar por titular en bloque ni destruir ante relaciones ambiguas. |
+| Mongo | `ratings` por pedido/autor/destinatario, `reports` 011 (`authorId`, `rescuerId`, `orderId`, `mediaId`), `orderRewardUpdates` 013 (`_id.orderId`, sin ID de actor) | Ratings compartidos: conservar score/relación histórica, limpiar comentario. Reporte exclusivo: borrar; compartido: conservar estructura, anonimizar y retirar texto/evidencia afectados sin ampliar la visibilidad. Borrar recibos por pedido exclusivo purgado; en pedidos históricos, sólo retener si sigue siendo necesario y sin ampliar el contrato 013. |
 | Mongo | `mediaReservations`, `mediaReservationQuotas` cuyo `_id` contiene `ownerId` | Inventariar reservas y asociaciones antes de borrar metadata; conservar sólo referencias operativas transitorias hasta confirmación S3. Eliminar reservas y cuotas del titular. |
 | Valkey | Revocación por `jti` (no índice por sujeto), buckets HMAC de Auth por origen/email/cuenta y cuota de 010 seudonimizada | Dejar expirar marcadores revocados y cuotas conforme a sus TTL: no scan, no borrar otros actores/orígenes ni retirar deny entries. No conservar JWT ni nueva lista de `jti`; el cierre por sujeto niega también tokens no enumerados. No perpetuar cuotas de 014. |
-| DynamoDB | `DynamoDbAuthenticationSecurityAuthority` usa item global `Id=authentication`, generación/estado/ventana; no fila por cuenta ni JWT | **No action**; respetar guardias normales de Auth. No borrar autoridad, resetear cohortes ni usarla como job store. |
+| DynamoDB | `DynamoDbAuthenticationSecurityAuthority` usa item global `Id=authentication`, generación/estado/ventana; no fila por cuenta ni JWT | **No action**; respetar guardias normales de Auth. |
 | S3 | `staging/orders/{owner}/{mediaId}.{ext}` y finales `orders/{mediaId}` de 008/011, incluidos huérfanos a partir de reservas | Borrar staging propio, imágenes/evidencias del titular y datos visuales vinculados a entregas/reportes redactados que no se puedan clasificar como no personales. Desvincular referencias antes de eliminar objeto; preservar objeto de contraparte sólo si no expone PII del borrado y no está sujeto a redacción; conservar el historial estructural, no una imagen dudosa. Confirmar ausencia efectiva de datos, no sólo delete marker. |
-| Android / copias | Keystore/prefs, estado de cuenta y caché local; copias/recibos ajenos al runtime | Limpiar datos propios de este dispositivo tras `202` en integración futura. No prometer borrar copias del receptor, clipboard externo o backups no computados por el worker. Gate específico de retención y re-aplicación de purge antes de restaurar copias. |
+| Android / copias | Keystore/prefs, estado de cuenta y caché local; copias/recibos ajenos al runtime | Integración futura tras `204`. No prometer borrado de copias del receptor o backups. Gate de retención y reaplicación del purge antes de restaurar copias. |
 
 ## 4. Historial y compatibilidad BSON — DELACC-04
 
@@ -45,14 +45,12 @@ No añadir estados 007 ni campos a `orders`, `users` o `ratings`. Conservar `Ord
 
 ## 5. Concurrencia, seguridad y reanudación — DELACC-05
 
-Una transacción Mongo serializa comprobación de entregas, estado `Disabled`, **cerca por sujeto** y un job de purge único. Toda mutación que pueda usar o recrear datos de los sujetos afectados debe acoplar su commit a la misma cerca, incluido Accept del publicador y del asignado, no sólo comprobar JWT antes. Si Accept gana, se rechaza la eliminación por entrega activa; si la cerca gana, no se asigna. Un simple check previo de `Active`, un lock en memoria o un `jti` revocado no bastan contra dos hosts. Llamadas en curso no pueden repoblar después del commit; response ya enviada no puede retirarse. Diagnósticos sólo etapa/outcome/correlación/latencia/retries; nunca job data, nombres, PII, keys de Media ni tokens.
-
-Worker interno persistente con lotes e idempotencia por etapa/objeto; no coordinador externo. No se libera la cerca ante error de red ni al caducar el lease. No se confirma terminal hasta verificar que no quedan datos en alcance ni operaciones capaces de recrearlos; la reejecución de un lote no puede restaurar información. Conservar deny tombstone mínimo (UUID y fecha de expiración del cierre) hasta pasar el máximo de validez de cualquier token potencial, incluida tolerancia/margen, después eliminarlo; sin backup de PII en el tombstone. Los stores con TTL se juzgan por su horizonte publicado, no por eliminación instantánea. Definición exacta de jobs/permisos en [plan](plan.md).
+Antes de habilitar, la admisión de DELETE y las escrituras relevantes deben entrar en conflicto real en Mongo; una lectura previa de `Active` o un lock local no bastan. Si gana Accept, DELETE devuelve `409`; si gana DELETE, Accept no debe asignar ni Create/Report/Payment recrear datos. La implementación inicial sólo consulta precondiciones; no concede autorización de escritura. Propuesta mínima y límites en el [plan](plan.md). No hay confirmación si faltan datos por purgar o puede haber escrituras posteriores; los controles de seguridad con TTL se conservan conforme a su horizonte.
 
 ## 6. Criterios e impacto
 
 - **AC-DELACC-01:** inicio/replay correctos, `401/403/409/503`, nunca borrar por ID aportado, cierre de todos los JWT del sujeto en ambas réplicas y ninguna ruta nueva de admin/status.
 - **AC-DELACC-02:** purge verificable por matriz con sujetos sintéticos; pedidos exclusivos desaparecen, compartidos preservan historial restante sin PII/UUID original; no ACL/estado/cuenta de otro usuario afectado.
-- **AC-DELACC-03:** dos hosts, carrera con Accept y demás escritores, ACK perdido, reinicio, ownership compartido, Valkey indisponible y S3 versionado/403/operación tardía; job no se pierde ni anuncia purge completo.
-- **AC-DELACC-04:** 21 contratos previos intactos para cuentas no afectadas, lectores BSON actuales y registros históricos legibles, redacción sin leak, realización sólo bajo release compatible sin escritores antiguos. Android consume únicamente DELETE nuevo después de aprobar flujo pendiente y reauth.
+- **AC-DELACC-03:** dos hosts, carreras con Accept y demás escritores, ACK incierto, reintento, Valkey indisponible y S3 versionado/403/operación tardía; sin `204` si no se puede verificar la conclusión.
+- **AC-DELACC-04:** 29 contratos previos intactos para cuentas no afectadas, lectores BSON actuales y registros históricos legibles, redacción sin fuga y sin escritores legacy durante la habilitación. Android queda fuera del incremento.
 - **Riesgo:** una copia no coordinada o una versión antigua pueden revivir datos; inventario incompleto de S3, backups/retención o permisos impide calificar purge. No confundir anonimización de los registros activos con anonimato frente a cualquier fuente externa.

@@ -72,7 +72,7 @@ public sealed class AuthenticationPipelineTests(AuthenticationDependenciesFixtur
     {
         await using var s = await PipelineScope.CreateAsync(fixture);
         await ProblemAsync(await s.SendAsync("/api/v1/auth/logout"), 401);
-        var token = s.Issue(); var other = s.Issue();
+        var token = await s.IssueForAccountAsync(); var other = await s.IssueForAccountAsync();
         foreach (var path in new[] { "/_058/protected", "/_058/protected/default", "/_058/protected/normal" })
         {
             using var before = await s.SendAsync(path, token, method: HttpMethod.Get);
@@ -271,6 +271,16 @@ public sealed class AuthenticationPipelineTests(AuthenticationDependenciesFixtur
         {
             var result = Services.GetRequiredService<IAccessTokenIssuer>().Issue(Guid.NewGuid());
             Assert.Equal(AccessTokenIssueStatus.Issued, result.Status); Track(result.AccessToken!); return result.AccessToken!;
+        }
+        internal async Task<string> IssueForAccountAsync()
+        {
+            var token = Issue();
+            var subject = Guid.Parse(new JsonWebToken(token).GetClaim("sub").Value);
+            var now = DateTime.UtcNow;
+            await Services.GetRequiredService<IMongoDatabase>().GetCollection<UserDocument>("users").InsertOneAsync(
+                new UserDocument(subject, "Fixture", $"{subject:N}@example.test", "fixture",
+                    Enver.API.Features.Authentication.Core.UserStatus.Active, now, now));
+            return token;
         }
         internal void Track(string token)
         {
