@@ -3,6 +3,7 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {Closed, requireThat, command, root, policy, evidence, readJson, save, sha256, identity, digest, filesBelow, output, GitHub} from '../ci/lib.mjs';
 import {resolve, verifyApproval} from './candidates.mjs';
+import {admitBridgeInstallation} from './bridge-admission.mjs';
 import {release, targetPlan, assertTarget, requireWindow, validAPass, approvalId} from './single-target-gate.mjs';
 import {sameRun} from './same-run.mjs';
 import {evidencePin, makeEvidence, verifyDocument} from './host-evidence.mjs';
@@ -169,6 +170,13 @@ async function priorAPass(s) {
   } finally { if (fs.existsSync(file)) fs.unlinkSync(file); fs.rmdirSync(dir); }
 }
 async function execute(phase) {
+  if (phase === 'bridge_admission') {
+    validateDispatch();
+    const target = targetPlan(process.env.ENVER_TARGET_HOST, policy.aws.instances);
+    const admission = await admitBridgeInstallation({mode:'bridge-installation', target:target.node});
+    console.log(`${admission.disposition}: ${admission.target} ${admission.approval.manifestDigest}; executionAuthorized=false`);
+    return;
+  }
   configured();
   const plan = targetPlan(process.env.ENVER_TARGET_HOST, policy.aws.instances);
   requireThat(plan.node === 'B' ? /^\d{1,20}$/.test(process.env.ENVER_HOST_A_PASS_RUN || '') && /^sha256:[a-f0-9]{64}$/.test(process.env.ENVER_HOST_A_PASS_ARTIFACT_SHA256 || '') : !process.env.ENVER_HOST_A_PASS_RUN && !process.env.ENVER_HOST_A_PASS_ARTIFACT_SHA256, 'A_PASS_INPUT_SCOPE', 'BLOCKED');
