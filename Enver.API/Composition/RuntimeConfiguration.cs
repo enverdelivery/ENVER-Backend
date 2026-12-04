@@ -51,7 +51,7 @@ public static class RuntimeConfiguration
     private sealed class RuntimeJsonProvider(JsonConfigurationSource source) : JsonConfigurationProvider(source)
     {
         private static readonly string[] SensitiveRoots =
-            ["Redis:ConnectionString", "MongoDb:ConnectionString", "RateLimiting:PseudonymizationKeyBase64", "Jwt:ActiveKid", "Jwt:Keys", PaymentKeysSection];
+            ["Redis:ConnectionString", "MongoDb:ConnectionString", "RateLimiting:PseudonymizationKeyBase64", "Jwt:ActiveKid", "Jwt:Keys", PaymentKeysSection, "AiModeration"];
 
         private static bool Sensitive(string? key) => key is not null && SensitiveRoots.Any(root =>
             key.Equals(root, StringComparison.OrdinalIgnoreCase) || key.StartsWith(root + ":", StringComparison.OrdinalIgnoreCase));

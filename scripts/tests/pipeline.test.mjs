@@ -36,6 +36,20 @@ test('gate rejects missing result, skipped job, foreign attempt, false NA and bl
   for (const [rows, needs] of [[[], {result: 'success'}], [[good], {result: 'skipped'}], [[{...good, attempt: '2'}], {result: 'success'}], [[{...good, state: 'NOT APPLICABLE', reason: 'PATH_SCOPE'}], {result: 'success'}], [[{...good, state: 'BLOCKED'}], {result: 'success'}]]) assert.throws(() => aggregate(['build_test'], rows, {build_test: needs}, {}, id));
 });
 test('explicit path-scoped NA is distinct from PASS', () => { assert.equal(aggregate(['build_test'], [{...good, state: 'NOT APPLICABLE', reason: 'PATH_SCOPE'}], {build_test: {result: 'success'}}, {build_test: false}, id)[0].state, 'NOT APPLICABLE'); });
+test('Docker Build may be skipped only with successful detection, explicit false scope, and no result', () => {
+  const docker = {...good, control: 'docker_build'};
+  const check = (rows, result, scoped, detection = 'success') => aggregate(['docker_build'], rows,
+    {detect_changes: {result: detection}, docker_build: {result}}, scoped, id);
+  const out = classify(['README.md']);
+  const required = classify(['Enver.API/Program.cs']);
+  assert.deepEqual(check([], 'skipped', out), [{control: 'docker_build', state: 'NOT APPLICABLE', reason: 'PATH_SCOPE'}]);
+  assert.equal(check([docker], 'success', required)[0].state, 'PASS');
+  for (const scope of [required, {}]) assert.throws(() => check([], 'skipped', scope));
+  assert.throws(() => check([], 'skipped', out, 'failure'));
+  assert.throws(() => check([docker], 'skipped', out));
+  for (const state of ['failure', 'cancelled', undefined]) assert.throws(() => check([], state, out));
+  for (const results of [[], [docker, docker]]) assert.throws(() => check(results, 'success', required));
+});
 test('container scanner errors and unfixed criticals never pass', () => {
   assert.throws(() => assessTrivy({})); assert.throws(() => assessTrivy({Results: [{Vulnerabilities: [{Severity: 'CRITICAL', FixedVersion: ''}]}]}));
   assert.equal(assessTrivy({Results: []}).highCritical, 0);

@@ -27,10 +27,11 @@ internal sealed class OrderDocument
     [BsonElement("idempotencyKey"), BsonGuidRepresentation(GuidRepresentation.Standard)] public Guid IdempotencyKey { get; init; }
     [BsonElement("fingerprint")] public required string Fingerprint { get; init; }
     [BsonElement("delivery"), BsonIgnoreIfNull] public OrderDeliveryDocument? Delivery { get; init; }
+    [BsonElement("moderatedMediaVersion"), BsonIgnoreIfNull] public string? ModeratedMediaVersion { get; init; }
 
     public Order ToOrder() => new(Id, OwnerId, RescuerId, RequesterName,
         new(Category, Title, SpecialInstructions, Amount, Location.ToLocation(), DeliveryTime, MediaId),
-        Currency, Status, CreatedAt, UpdatedAt, CancelledAt) { Delivery = Delivery?.ToProgress() };
+        Currency, Status, CreatedAt, UpdatedAt, CancelledAt) { Delivery = Delivery?.ToProgress(), ModeratedMediaVersion = ModeratedMediaVersion };
 
     public static OrderDocument From(OrderCreation creation)
     {
@@ -43,7 +44,7 @@ internal sealed class OrderDocument
             Amount = draft.Amount, Currency = order.Currency, Location = OrderLocationDocument.From(draft.Location),
             DeliveryTime = draft.DeliveryTime, MediaId = draft.MediaId, Status = order.Status, CreatedAt = order.CreatedAt,
             UpdatedAt = order.UpdatedAt, CancelledAt = order.CancelledAt, IdempotencyKey = creation.IdempotencyKey,
-            Fingerprint = creation.Fingerprint, Delivery = OrderDeliveryDocument.From(order.Delivery)
+            Fingerprint = creation.Fingerprint, Delivery = OrderDeliveryDocument.From(order.Delivery), ModeratedMediaVersion = order.ModeratedMediaVersion
         };
     }
 }

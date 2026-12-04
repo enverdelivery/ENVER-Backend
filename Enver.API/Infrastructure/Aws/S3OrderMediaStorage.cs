@@ -225,6 +225,20 @@ public sealed class S3OrderMediaStorage(IOptions<MediaOptions> options, IMediaSi
         catch (Exception) when (!token.IsCancellationRequested) { return null; }
     }
 
+    public async Task<string?> SignVersionAsync(Features.ContentModeration.ModerationImage image, CancellationToken token)
+    {
+        try
+        {
+            using var client = await OpenAsync(token);
+            return client is null ? null : await client.GetPreSignedURLAsync(new GetPreSignedUrlRequest
+            {
+                BucketName = options.Value.BucketName, Key = image.Key, VersionId = image.VersionId,
+                Expires = clock.GetUtcNow().AddSeconds(ReadLifetimeSeconds).UtcDateTime, Verb = HttpVerb.GET, Protocol = Protocol.HTTPS
+            }).WaitAsync(token);
+        }
+        catch (Exception) when (!token.IsCancellationRequested) { return null; }
+    }
+
     private async Task<AmazonS3Client?> OpenAsync(CancellationToken token)
     {
         var config = options.Value;

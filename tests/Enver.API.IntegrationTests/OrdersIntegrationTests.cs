@@ -1,13 +1,18 @@
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
+using Amazon;
+using Amazon.BedrockRuntime;
+using Amazon.BedrockRuntime.Model;
 using Enver.API.Features.Authentication.Application.Ports;
 using Enver.API.Features.Authentication.Core;
 using Enver.API.Features.Media;
+using Enver.API.Features.ContentModeration;
 using Enver.API.Features.Orders.Application;
 using Enver.API.Features.Orders.Core;
 using Enver.API.Features.Users.Application;
 using Enver.API.Http;
+using Enver.API.Infrastructure.Aws;
 using Enver.API.Infrastructure.MongoDB;
 using Enver.API.Infrastructure.Redis;
 using Enver.Testing;
@@ -32,11 +37,13 @@ public sealed class OrdersIntegrationTests(AuthenticationDependenciesFixture fix
     public async Task Media_attachment_round_trips_through_real_mongo_and_unique_media_index()
     {
         var storage = new MongoMediaFixture();
+        var providers = new ModerationProviderFake();
         await using var scope = await RegistrationTestScope.CreateAsync(fixture, initializeQuota: false, probeRegistrationStore: false,
             configureServices: services =>
             {
                 services.AddSingleton<IOrderMediaStorage>(storage);
                 services.AddSingleton<IManagedMediaStorage>(storage);
+                providers.Register(services);
                 services.PostConfigure<MediaOptions>(o => { o.MaxReservationsPerWindow = 10; o.ReservationWindowMinutes = 10; });
             });
         using var setup = new RequestBudget(15000, default);
@@ -66,12 +73,61 @@ public sealed class OrdersIntegrationTests(AuthenticationDependenciesFixture fix
         using var repeated = await JsonAsync(replay, 200);
         Assert.Equal(orderId, repeated.RootElement.GetProperty("id").GetGuid());
         Assert.Equal(1, storage.Promotions);
+        Assert.Equal(new ModerationImage($"orders/{mediaId:D}", "fixture-object-version"), Assert.Single(providers.Images));
+        Assert.Single(providers.Text);
+        Assert.Equal("fixture-object-version", persisted["moderatedMediaVersion"].AsString);
+        Assert.EndsWith("versionId=fixture-object-version", body.RootElement.GetProperty("imageUrl").GetString());
+
+        using var disabled = scope.AddHost(configureServices: services =>
+        {
+            services.AddSingleton<IOrderMediaStorage>(storage);
+            providers.Register(services, enabled: false);
+        });
+        using var detailRequest = new HttpRequestMessage(HttpMethod.Get, $"{Root}/{orderId:D}");
+        detailRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", owner.Token);
+        using var detail = await disabled.SendAsync(detailRequest);
+        using var read = await JsonAsync(detail, 200);
+        Assert.Equal(orderId, read.RootElement.GetProperty("id").GetGuid());
+        Assert.EndsWith("versionId=fixture-object-version", read.RootElement.GetProperty("imageUrl").GetString());
+        Assert.Single(providers.Images);
+        Assert.Single(providers.Text);
 
         // The database remains the final authority on uniqueness even if a caller bypasses promotion in a test.
         var store = scope.Services.GetRequiredService<IOrderStore>();
         var original = (await store.FindCreationAsync(owner.Id, key, setup)).Value!;
         var duplicate = original with { Order = original.Order with { Id = Guid.NewGuid() }, IdempotencyKey = Guid.NewGuid() };
         Assert.Equal(OrderStoreStatus.Duplicate, (await store.InsertAsync(duplicate, setup)).Status);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Bedrock_timeout_or_cancellation_is_unavailable_without_publication(bool canceled)
+    {
+        using var aws = new InterruptedBedrock(canceled);
+        await using var scope = await RegistrationTestScope.CreateAsync(fixture, initializeQuota: false,
+            probeRegistrationStore: false, configureServices: services => services.AddSingleton<ITextModerationProvider>(
+                new BedrockGuardrailTextModerationProvider(aws, "fixture", "7")));
+        using var setup = new RequestBudget(15000, default);
+        var owner = await SeedAsync(scope, "bedrock-timeout@uttt.edu.mx", setup);
+        var key = Guid.NewGuid();
+        using var reply = await SendAsync(scope, owner.Token, HttpMethod.Post, Root, key, Payload);
+        await scope.AssertProblemAsync(reply, 503, "temporarily_unavailable");
+        Assert.Equal(1, aws.Calls);
+        var store = scope.Services.GetRequiredService<IOrderStore>();
+        Assert.Equal(OrderStoreStatus.Missing, (await store.FindCreationAsync(owner.Id, key, setup)).Status);
+    }
+
+    private sealed class InterruptedBedrock(bool canceled) : AmazonBedrockRuntimeClient("fixture", "fixture", RegionEndpoint.USEast1)
+    {
+        internal int Calls;
+
+        public override Task<ApplyGuardrailResponse> ApplyGuardrailAsync(ApplyGuardrailRequest request, CancellationToken token)
+        {
+            Calls++;
+            return canceled ? Task.FromCanceled<ApplyGuardrailResponse>(new CancellationToken(true))
+                : Task.FromException<ApplyGuardrailResponse>(new TimeoutException());
+        }
     }
 
     private sealed class MongoMediaFixture : IManagedMediaStorage, IOrderMediaStorage
@@ -86,9 +142,56 @@ public sealed class OrdersIntegrationTests(AuthenticationDependenciesFixture fix
             ? (MediaLookup.Found, (MediaObject?)new MediaObject("image/png", 20, "etag", null, null)) : key == target
             ? (MediaLookup.Found, copy) : (MediaLookup.Missing, null));
         public Task<MediaCopyOutcome> CopyIfAbsentAsync(string source, string destination, MediaObject verified, string attachment, CancellationToken token)
-        { Assert.Equal(UploadedKey, source); target = destination; copy = verified with { Attachment = attachment }; Promotions++; return Task.FromResult(MediaCopyOutcome.Completed); }
+        { Assert.Equal(UploadedKey, source); target = destination; copy = verified with { Attachment = attachment, VersionId = "fixture-object-version" }; Promotions++; return Task.FromResult(MediaCopyOutcome.Completed); }
+        public Task<string?> SignVersionAsync(ModerationImage image, CancellationToken token) =>
+            Task.FromResult<string?>($"https://media.invalid/{image.Key}?versionId={image.VersionId}");
         public Task<IReadOnlyDictionary<string, string>?> SignReadsAsync(IReadOnlyList<string> keys, CancellationToken token) =>
             Task.FromResult<IReadOnlyDictionary<string, string>?>(keys.ToDictionary(k => k, k => $"https://media.invalid/{k}?signed=true"));
+    }
+
+    [Fact]
+    public async Task Moderation_rejection_is_terminal_and_disabled_create_does_not_bypass_or_block_replay()
+    {
+        var providers = new ModerationProviderFake { TextOutcome = ProviderOutcome.Rejected };
+        await using var scope = await RegistrationTestScope.CreateAsync(fixture, initializeQuota: false,
+            probeRegistrationStore: false, configureServices: services => providers.Register(services));
+        using var setup = new RequestBudget(15000, default);
+        var owner = await SeedAsync(scope, "moderation-owner@uttt.edu.mx", setup);
+        var rejected = Guid.NewGuid();
+        for (var i = 0; i < 2; i++)
+        {
+            using var reply = await SendAsync(scope, owner.Token, HttpMethod.Post, Root, rejected, Payload);
+            await scope.AssertProblemAsync(reply, 422, "content_rejected");
+        }
+        var input = Assert.Single(providers.Text);
+        Assert.Equal(new ModerationText("Torta", "Sin cebolla", "Nombre Auth"), input);
+        Assert.Empty(providers.Images);
+        var store = scope.Services.GetRequiredService<IOrderStore>();
+        Assert.Equal(OrderStoreStatus.Missing, (await store.FindCreationAsync(owner.Id, rejected, setup)).Status);
+        using (var conflict = await SendAsync(scope, owner.Token, HttpMethod.Post, Root, rejected, Payload.Replace("Torta", "Otro")))
+            await scope.AssertProblemAsync(conflict, 409, "idempotency_conflict");
+
+        providers.TextOutcome = ProviderOutcome.Approved;
+        var approved = Guid.NewGuid();
+        using var replyApproved = await SendAsync(scope, owner.Token, HttpMethod.Post, Root, approved, Payload);
+        using var order = await JsonAsync(replyApproved, 201);
+        var receipt = await scope.Services.GetRequiredService<IOrderModerationStore>().ReadAsync(owner.Id, approved, setup);
+        Assert.Equal(ContentModerationStatus.Approved, receipt.Value?.Status);
+
+        using var disabled = scope.AddHost(configureServices: services => providers.Register(services, enabled: false));
+        async Task<HttpResponseMessage> DisabledPost(Guid key)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, Root) { Content = new StringContent(Payload, Encoding.UTF8, "application/json") };
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", owner.Token);
+            request.Headers.Add("Idempotency-Key", key.ToString("D"));
+            return await disabled.SendAsync(request);
+        }
+        using (var paused = await DisabledPost(Guid.NewGuid())) await scope.AssertProblemAsync(paused, 503, "temporarily_unavailable");
+        using (var denied = await DisabledPost(rejected)) await scope.AssertProblemAsync(denied, 422, "content_rejected");
+        using var replay = await DisabledPost(approved);
+        using var repeated = await JsonAsync(replay, 200);
+        Assert.Equal(order.RootElement.GetProperty("id").GetGuid(), repeated.RootElement.GetProperty("id").GetGuid());
+        Assert.Equal(2, providers.Text.Count);
     }
 
     [Fact]
@@ -107,7 +210,7 @@ public sealed class OrdersIntegrationTests(AuthenticationDependenciesFixture fix
 
         using (var invalid = await SendAsync(scope, first.Token, HttpMethod.Post, Root, key, Payload.Insert(1, "\"ownerId\":\"other\",")))
             await scope.AssertProblemAsync(invalid, 400, "validation_failed");
-        using (var missing = await SendAsync(scope, first.Token, HttpMethod.Post, Root, key,
+        using (var missing = await SendAsync(scope, first.Token, HttpMethod.Post, Root, Guid.NewGuid(),
             Payload.Replace("\"mediaId\":null", $"\"mediaId\":\"{Guid.NewGuid():D}\"", StringComparison.Ordinal)))
             await scope.AssertProblemAsync(missing, 404, "not_found");
 
@@ -417,16 +520,21 @@ public sealed class OrdersIntegrationTests(AuthenticationDependenciesFixture fix
         Assert.Single(inserts, x => x.Status == OrderStoreStatus.Duplicate);
 
         // Simular ACK perdido al llamar al servicio: Mongo sí confirmó el primer insert.
-        var uncertain = new LoseFirstInsertAck(a);
+        var uncertain = new LoseFirstInsertAck(new MongoOrderModerationStore(scope.Database, scope.Options,
+            new MongoOrderStore(scope.Database, scope.Options)));
+        var providers = new ModerationProviderFake();
         var account = Mongo024IntegrationScope.User();
         await scope.Users.InsertOneAsync(UserDocument.FromUser(account));
-        var service = new OrderService(scope.Store, new MongoUserProfileStore(scope.Database, scope.Options), uncertain, TimeProvider.System,
-            new OrderMediaService(new MongoMediaReservationStore(scope.Database, scope.Options), new MongoMediaFixture(), TimeProvider.System));
+        var service = new OrderService(scope.Store, new MongoUserProfileStore(scope.Database, scope.Options), a, TimeProvider.System,
+            new OrderModeration(new(true, "fixture"), uncertain, providers, providers,
+                new OrderMediaService(new MongoMediaReservationStore(scope.Database, scope.Options), new MongoMediaFixture(), TimeProvider.System),
+                TimeProvider.System, Microsoft.Extensions.Logging.Abstractions.NullLogger<OrderModeration>.Instance));
         var key = Guid.NewGuid();
         using var retryBudget = new RequestBudget(10000, default);
-        Assert.Equal(OrderOutcome.Unavailable, (await service.CreateAsync(account, key, order.Draft, retryBudget)).Outcome);
+        Assert.Equal(OrderOutcome.Ok, (await service.CreateAsync(account, key, order.Draft, retryBudget)).Outcome);
         Assert.Equal(OrderOutcome.Ok, (await service.CreateAsync(account, key, order.Draft, retryBudget)).Outcome);
         Assert.Equal(1, uncertain.InsertAttempts);
+        Assert.Single(providers.Text);
     });
 
     private static OrderCreation NewCancellationCreation(Guid owner, DateTime now) => new(
@@ -434,23 +542,44 @@ public sealed class OrdersIntegrationTests(AuthenticationDependenciesFixture fix
             new(OrderCategory.Food, "Torta", null, 30, new("Salón", null, null, null, null), DeliveryPreference.Now, null),
             Order.V1Currency, OrderStatus.Published, now, now, null), Guid.NewGuid(), "fixture");
 
-    private sealed class LoseFirstInsertAck(IOrderStore store) : IOrderStore
+    [Fact]
+    public Task Expired_moderation_lease_cannot_publish_and_reclaimed_lease_commits_both_records() => Mongo024IntegrationScope.SafelyAsync(async () =>
+    {
+        await using var scope = new Mongo024IntegrationScope(fixture);
+        var owner = Mongo024IntegrationScope.User();
+        await scope.Users.InsertOneAsync(UserDocument.FromUser(owner));
+        var orders = new MongoOrderStore(scope.Database, scope.Options);
+        var receipts = new MongoOrderModerationStore(scope.Database, scope.Options, orders);
+        using var budget = new RequestBudget(15000, default);
+        var now = DateTime.UtcNow;
+        var creation = NewCancellationCreation(owner.Id, now);
+        var old = (await receipts.ClaimAsync(owner.Id, creation.IdempotencyKey, creation.Fingerprint, "v1", now.AddSeconds(-20), budget)).Value!;
+        var approval = new ModerationDecision(ProviderOutcome.Approved, "fixture");
+        Assert.Equal(OrderStoreStatus.Missing, (await receipts.PublishAsync(creation, old, approval, null, null, now, budget)).Status);
+        Assert.Equal(OrderStoreStatus.Missing, (await orders.FindCreationAsync(owner.Id, creation.IdempotencyKey, budget)).Status);
+        var claim = (await receipts.ClaimAsync(owner.Id, creation.IdempotencyKey, creation.Fingerprint, "v2", now, budget)).Value!;
+        Assert.NotEqual(old.LeaseId, claim.LeaseId);
+        Assert.Equal(OrderStoreStatus.Missing, (await receipts.PublishAsync(creation, old, approval, null, null, now, budget)).Status);
+        Assert.Equal(OrderStoreStatus.Confirmed, (await receipts.PublishAsync(creation, claim, approval, null, null, now, budget)).Status);
+        Assert.Equal(ContentModerationStatus.Approved, (await receipts.ReadAsync(owner.Id, creation.IdempotencyKey, budget)).Value?.Status);
+        Assert.Equal(creation.Order.Id, (await orders.FindCreationAsync(owner.Id, creation.IdempotencyKey, budget)).Value?.Order.Id);
+    });
+
+    private sealed class LoseFirstInsertAck(IOrderModerationStore store) : IOrderModerationStore
     {
         public int InsertAttempts { get; private set; }
-        public async Task<OrderStoreResult<Order>> InsertAsync(OrderCreation creation, RequestBudget budget)
+        public async Task<OrderStoreResult<Order>> PublishAsync(OrderCreation creation, ModerationReceipt claim,
+            ModerationDecision text, ModerationDecision? image, string? version, DateTime now, RequestBudget budget)
         {
             InsertAttempts++;
-            Assert.Equal(OrderStoreStatus.Confirmed, (await store.InsertAsync(creation, budget)).Status);
+            Assert.Equal(OrderStoreStatus.Confirmed, (await store.PublishAsync(creation, claim, text, image, version, now, budget)).Status);
             return new(OrderStoreStatus.Unavailable);
         }
-        public Task<OrderStoreResult<OrderCreation>> FindCreationAsync(Guid owner, Guid key, RequestBudget budget) => store.FindCreationAsync(owner, key, budget);
-        public Task<OrderStoreResult<Order>> FindOwnedAsync(Guid id, Guid owner, RequestBudget budget) => throw new NotSupportedException();
-        public Task<OrderStoreResult<Order>> FindVisibleAsync(Guid id, Guid viewer, RequestBudget budget) => throw new NotSupportedException();
-        public Task<OrderStoreResult<Order>> CancelPublishedAsync(Guid id, Guid owner, DateTime now, RequestBudget budget) => throw new NotSupportedException();
-        public Task<OrderStoreResult<Order>> AdvanceDeliveryAsync(Guid id, Guid actor, OrderDeliveryAction action, DateTime now,
-            RequestBudget budget) => throw new NotSupportedException();
-        public Task<OrderStoreResult<IReadOnlyList<Order>>> ListAsync(OrderListing listing, Guid viewer, OrderPosition? after, int take,
-            RequestBudget budget) => throw new NotSupportedException();
+        public Task<OrderStoreResult<ModerationReceipt>> ReadAsync(Guid owner, Guid key, RequestBudget budget) => store.ReadAsync(owner, key, budget);
+        public Task<OrderStoreResult<ModerationReceipt>> ClaimAsync(Guid owner, Guid key, string fingerprint,
+            string policy, DateTime now, RequestBudget budget) => store.ClaimAsync(owner, key, fingerprint, policy, now, budget);
+        public Task<bool> RejectAsync(OrderCreation creation, ModerationReceipt claim, ModerationDecision text,
+            ModerationDecision? image, string? version, DateTime now, RequestBudget budget) => throw new NotSupportedException();
     }
 
     internal static async Task<(Guid Id, string Token)> SeedAsync(RegistrationTestScope scope, string email, RequestBudget budget)

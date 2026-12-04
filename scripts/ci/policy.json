@@ -28,7 +28,7 @@
   ],
   "runtimeProjects": {
     "linux": ["Enver.QuotaControl.Tests", "Enver.QuotaControl.Bootstrap.Tests", "Enver.RuntimeConfig.Materializer.Tests"],
-    "win32": ["Enver.QuotaControl.PipeProducer.Tests", "Enver.QuotaControl.Orchestrator.Tests"]
+    "win32": ["Enver.QuotaControl.PipeProducer.Tests", "Enver.QuotaControl.Orchestrator.Tests", "Enver.RuntimeConfig.Materializer.Tests"]
   },
   "aws": {
     "account": "926925605666",

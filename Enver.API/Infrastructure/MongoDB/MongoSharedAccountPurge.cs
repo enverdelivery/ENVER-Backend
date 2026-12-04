@@ -90,7 +90,8 @@ internal sealed class MongoSharedAccountPurge(IMongoDatabase database, MongoDbOp
                     if (delivery.GetValue(role, BsonNull.Value) is BsonDocument mark && mark.GetValue("actorId", BsonNull.Value).Equals(old))
                         changes.Add($"delivery.{role}.actorId", marker);
             TrackMedia(row, removed);
-            await orders.UpdateOneAsync(session, F.Eq("_id", id), new BsonDocument("$set", changes), cancellationToken: token);
+            await orders.UpdateOneAsync(session, F.Eq("_id", id), new BsonDocument
+            { { "$set", changes }, { "$unset", new BsonDocument("moderatedMediaVersion", 1) } }, cancellationToken: token);
 
             foreach (var rating in await ratings.Find(session, relation & ratingFilter).ToListAsync(token))
                 await RedactAsync(ratings, rating, "comment", ["authorId", "recipientId"], marker, false);

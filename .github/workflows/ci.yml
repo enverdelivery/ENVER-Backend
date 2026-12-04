@@ -176,6 +176,7 @@ jobs:
   docker_build:
     name: Docker Build
     needs: [detect_changes, build_test, integration_validation, runtime_tool_tests, semgrep, dependency_review, secret_scan, container_lint, iac_validation, contract_tests]
+    if: success() && fromJSON(needs.detect_changes.outputs.scope).docker_build
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:

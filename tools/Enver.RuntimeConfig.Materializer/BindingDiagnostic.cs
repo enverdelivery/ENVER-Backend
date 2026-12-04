@@ -3,6 +3,7 @@ using System.Text.Json.Nodes;
 using Enver.API.Composition;
 using Enver.API.Configuration;
 using Enver.API.Infrastructure.Redis;
+using Enver.API.Features.Media;
 using Enver.API.Features.Users.Validation;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -113,6 +114,25 @@ internal static class BindingDiagnostic
             throw new DeliveryFailure("contract-invalid");
         BoundSection(config.GetSection("Media"), media);
         BoundSection(config.GetSection("RescuerEnrollment"), enrollment);
+        // Older protected files can still be validated; a missing section cannot enable Create.
+        if (payload.TryGetProperty("AiModeration", out _))
+        {
+            var ai = Section(payload, "AiModeration", "Enabled", "PolicyVersion", "Text", "Image");
+            var text = Section(ai, "Text", "Provider", "Region", "GuardrailIdentifier", "GuardrailVersion");
+            var image = Section(ai, "Image", "Provider", "Region", "ModelVersion", "MinConfidence");
+            var enabled = ai.GetProperty("Enabled");
+            var policy = ai.GetProperty("PolicyVersion");
+            var section = config.GetSection("AiModeration");
+            if (enabled.ValueKind is not (JsonValueKind.True or JsonValueKind.False) || policy.ValueKind != JsonValueKind.String ||
+                section["Enabled"] != enabled.ToString() || section["PolicyVersion"] != policy.GetString() ||
+                image.GetProperty("MinConfidence").ValueKind != JsonValueKind.Number)
+                throw new DeliveryFailure("contract-invalid");
+            BoundSection(section.GetSection("Text"), text);
+            BoundSection(section.GetSection("Image"), image);
+            if (enabled.GetBoolean() && !ModerationServiceCollectionExtensions.ModerationSettings.Read(config, new MediaOptions
+                { Region = media.GetProperty("Region").GetString(), BucketName = media.GetProperty("BucketName").GetString() }).Policy.Enabled)
+                throw new DeliveryFailure("contract-invalid");
+        }
     }
 
     private static JsonElement Section(JsonElement root, string name, params string[] keys)

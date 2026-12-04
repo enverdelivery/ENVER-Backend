@@ -2,7 +2,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using Enver.API.Features.Authentication.Application.Ports;
 using Enver.API.Features.Authentication.Core;
-using Enver.API.Features.Media;
+using Enver.API.Features.ContentModeration;
 using Enver.API.Features.Orders.Contracts;
 using Enver.API.Features.Orders.Core;
 using Enver.API.Features.Users.Application;
@@ -10,10 +10,11 @@ using Enver.API.Http;
 
 namespace Enver.API.Features.Orders.Application;
 
-public enum OrderOutcome { Ok, Created, Forbidden, NotFound, StateConflict, IdempotencyConflict, Unavailable, MediaNotUsable }
+public enum OrderOutcome { Ok, Created, Forbidden, NotFound, StateConflict, IdempotencyConflict, Unavailable, MediaNotUsable, ContentRejected }
 public sealed record OrderResult(OrderOutcome Outcome, Order? Order = null);
 
-public sealed class OrderService(IUserStore accounts, IUserProfileStore profiles, IOrderStore orders, TimeProvider clock, OrderMediaService media)
+public sealed class OrderService(IUserStore accounts, IUserProfileStore profiles, IOrderStore orders, TimeProvider clock,
+    OrderModeration moderation)
 {
     public async ValueTask<(OrderOutcome Outcome, User? Account)> AuthenticateAccountAsync(Guid id, RequestBudget budget)
     {
@@ -54,6 +55,12 @@ public sealed class OrderService(IUserStore accounts, IUserProfileStore profiles
         var existing = await orders.FindCreationAsync(account.Id, key, budget);
         if (existing.Status != OrderStoreStatus.Missing) return Replay(existing);
 
+        if (await moderation.ReadAsync(account.Id, key, fingerprint, budget) is { } outcome)
+        {
+            var winner = await orders.FindCreationAsync(account.Id, key, budget);
+            return winner.Status == OrderStoreStatus.Missing ? new(outcome) : Replay(winner);
+        }
+
         var profile = await profiles.ReadAsync(account.Id, budget);
         var name = profile.Status switch
         {
@@ -63,31 +70,14 @@ public sealed class OrderService(IUserStore accounts, IUserProfileStore profiles
         };
         if (name is null || budget.Cause != BudgetCancellationCause.None) return new(OrderOutcome.Unavailable);
 
-        if (draft.MediaId is { } mediaId)
-        {
-            var attachment = await media.PrepareAsync(account.Id, mediaId, key, fingerprint, budget);
-            if (attachment != MediaAttachment.Ready)
-            {
-                // A concurrent create might have committed (including a body/key conflict).
-                var winner = await orders.FindCreationAsync(account.Id, key, budget);
-                if (winner.Status != OrderStoreStatus.Missing) return Replay(winner);
-                return new(attachment switch
-                {
-                    MediaAttachment.NotFound => OrderOutcome.NotFound,
-                    MediaAttachment.NotUsable => OrderOutcome.MediaNotUsable,
-                    _ => OrderOutcome.Unavailable
-                });
-            }
-        }
-
         var now = DateTimeOffset.FromUnixTimeMilliseconds(clock.GetUtcNow().ToUnixTimeMilliseconds()).UtcDateTime;
         var order = new Order(Guid.NewGuid(), account.Id, null, name, draft, Order.V1Currency, OrderStatus.Published, now, now, null);
-        var inserted = await orders.InsertAsync(new(order, key, fingerprint), budget);
-        if (inserted is { Status: OrderStoreStatus.Confirmed, Value: { } confirmed }) return new(OrderOutcome.Created, confirmed);
-        if (inserted.Status == OrderStoreStatus.Duplicate)
-            return Replay(await orders.FindCreationAsync(account.Id, key, budget));
-        // Un ACK incierto no prueba ausencia de efectos. Solo un retry del cliente con la misma clave reconcilia.
-        return new(OrderOutcome.Unavailable);
+        var result = await moderation.PublishAsync(new(order, key, fingerprint), budget);
+        if (result.Outcome is not (OrderOutcome.Unavailable or OrderOutcome.MediaNotUsable or OrderOutcome.NotFound) || budget.Cause != BudgetCancellationCause.None) return result;
+        var confirmed = await orders.FindCreationAsync(account.Id, key, budget);
+        if (confirmed.Status != OrderStoreStatus.Missing) return Replay(confirmed);
+        return result.Outcome == OrderOutcome.Unavailable
+            ? new(await moderation.ReadAsync(account.Id, key, fingerprint, budget) ?? OrderOutcome.Unavailable) : result;
     }
 
     public async Task<OrderResult> CancelAsync(Guid id, Guid owner, RequestBudget budget)

@@ -142,6 +142,9 @@ public sealed partial class TokenValidationTests
             services.AddSingleton<IOrderMediaStorage>(data);
             services.AddSingleton(TimeProvider.System);
             services.AddScoped<OrderMediaService>();
+            services.AddSingleton<Enver.API.Features.ContentModeration.IOrderModerationStore>(data);
+            new Enver.Testing.ModerationProviderFake().Register(services, enabled: false);
+            services.AddScoped<Enver.API.Features.ContentModeration.OrderModeration>();
             services.AddScoped<OrderService>();
             services.AddScoped(sp => (OrderRewardService)Activator.CreateInstance(typeof(OrderRewardService), BindingFlags.Instance | BindingFlags.NonPublic,
                 null, [orders, port, TimeProvider.System, sp.GetRequiredService<ILogger<OrderRewardService>>()], null)!);

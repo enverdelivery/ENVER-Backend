@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using Enver.API.Features.Orders.Core;
+using Enver.API.Features.ContentModeration;
 using Enver.API.Http;
 
 namespace Enver.API.Features.Media;
@@ -24,16 +25,30 @@ public interface IOrderMediaStorage
     Task<(MediaLookup Status, MediaObject? Object)> HeadAsync(string key, CancellationToken token);
     Task<MediaCopyOutcome> CopyIfAbsentAsync(string source, string target, MediaObject verified, string attachment, CancellationToken token);
     Task<IReadOnlyDictionary<string, string>?> SignReadsAsync(IReadOnlyList<string> keys, CancellationToken token);
+    Task<string?> SignVersionAsync(ModerationImage image, CancellationToken token) => Task.FromResult<string?>(null);
 }
 
 public sealed class OrderMediaService(IOrderMediaReservations reservations, IOrderMediaStorage storage, TimeProvider clock)
 {
+    private static string Marker(Guid owner, Guid key, string fingerprint) =>
+        Convert.ToHexString(SHA256.HashData(Encoding.ASCII.GetBytes($"v1:{owner:D}:{key:D}:{fingerprint}")));
+
     public Task<MediaAttachment> PrepareAsync(Guid owner, Guid mediaId, Guid createKey, string fingerprint, RequestBudget budget) =>
-        PrepareMarkedAsync(owner, mediaId,
-            Convert.ToHexString(SHA256.HashData(Encoding.ASCII.GetBytes($"v1:{owner:D}:{createKey:D}:{fingerprint}"))), budget);
+        PrepareMarkedAsync(owner, mediaId, Marker(owner, createKey, fingerprint), budget);
+
+    internal async Task<(MediaAttachment Status, ModerationImage? Image)> PrepareModerationAsync(Guid owner, Guid mediaId,
+        Guid createKey, string fingerprint, RequestBudget budget)
+    {
+        var marker = Marker(owner, createKey, fingerprint);
+        ModerationImage? image = null;
+        var status = await PrepareMarkedAsync(owner, mediaId, marker, budget,
+            obj => image = new(FinalKey(mediaId), obj.VersionId!));
+        return (status, image);
+    }
 
     // Only the backend supplies markers; the destination and conditional promotion are shared across purposes.
-    internal async Task<MediaAttachment> PrepareMarkedAsync(Guid owner, Guid mediaId, string marker, RequestBudget budget)
+    internal async Task<MediaAttachment> PrepareMarkedAsync(Guid owner, Guid mediaId, string marker, RequestBudget budget,
+        Action<MediaObject>? captureVersion = null)
     {
         var (status, reservation) = await reservations.FindOwnedAsync(mediaId, owner, budget);
         if (budget.Cause != BudgetCancellationCause.None) return MediaAttachment.Unavailable;
@@ -42,6 +57,8 @@ public sealed class OrderMediaService(IOrderMediaReservations reservations, IOrd
             return MediaAttachment.Unavailable;
         var mime = reservation.ContentType;
         var ext = MediaPresignService.Extension(mime);
+        if (captureVersion is not null && (!reservation.Managed || !reservation.UploadCompleted))
+            return MediaAttachment.NotUsable;
         if (reservation.Status != MediaStatus.Pending || ext is null ||
             reservation.ObjectKey != StagingKey(owner, mediaId, ext) ||
             reservation.CreatedAt >= reservation.UploadExpiresAt || reservation.CreatedAt > clock.GetUtcNow().UtcDateTime)
@@ -87,8 +104,13 @@ public sealed class OrderMediaService(IOrderMediaReservations reservations, IOrd
             _ => MediaAttachment.Unavailable
         };
 
-        MediaAttachment CheckFinal(MediaObject? obj) => obj is not null && ValidImage(obj, mime) && obj.Attachment == marker
-            ? MediaAttachment.Ready : MediaAttachment.NotUsable;
+        MediaAttachment CheckFinal(MediaObject? obj)
+        {
+            if (obj is null || !ValidImage(obj, mime) || obj.Attachment != marker) return MediaAttachment.NotUsable;
+            if (captureVersion is not null && !ModerationImageIdentity.IsVersioned(obj.VersionId)) return MediaAttachment.Unavailable;
+            captureVersion?.Invoke(obj);
+            return MediaAttachment.Ready;
+        }
     }
 
     public async Task<IReadOnlyDictionary<Guid, VisibleOrderMedia>> ReadVisibleAsync(IEnumerable<Order> orders, Guid viewer, RequestBudget budget)
@@ -104,15 +126,20 @@ public sealed class OrderMediaService(IOrderMediaReservations reservations, IOrd
             if (await HasReadReservationAsync(order.OwnerId, order.Draft.MediaId!.Value, budget)) owned.Add(order);
         var eligible = await ActiveParticipantsAsync(owned);
         if (eligible.Length == 0) return result;
-        var signed = await storage.SignReadsAsync(eligible.Select(o => FinalKey(o.Draft.MediaId!.Value)).Distinct().ToArray(), budget.Token);
+        var legacy = eligible.Where(o => o.ModeratedMediaVersion is null).Select(o => FinalKey(o.Draft.MediaId!.Value)).Distinct().ToArray();
+        var signed = legacy.Length == 0 ? null : await storage.SignReadsAsync(legacy, budget.Token);
+        var versions = new Dictionary<Guid, string?>();
+        foreach (var order in eligible)
+            if (ModerationImageIdentity.IsVersioned(order.ModeratedMediaVersion))
+                versions[order.Id] = await storage.SignVersionAsync(new(FinalKey(order.Draft.MediaId!.Value), order.ModeratedMediaVersion!), budget.Token);
         budget.ThrowIfCancellationRequested();
         // Recheck after signing before handing a capability to the caller. This does not
         // retroactively revoke URLs already delivered before the account was locked.
         foreach (var order in await ActiveParticipantsAsync(eligible))
         {
             var key = FinalKey(order.Draft.MediaId!.Value);
-            result.Add(order.Id, new(signed is not null && signed.TryGetValue(key, out var url) &&
-                Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttps ? url : null));
+            var url = order.ModeratedMediaVersion is not null ? versions.GetValueOrDefault(order.Id) : signed?.GetValueOrDefault(key);
+            result.Add(order.Id, new(Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttps ? url : null));
         }
         return result;
 

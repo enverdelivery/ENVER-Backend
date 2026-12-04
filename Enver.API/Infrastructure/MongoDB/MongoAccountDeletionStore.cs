@@ -90,6 +90,7 @@ internal sealed class MongoAccountDeletionStore(IMongoDatabase database, MongoDb
         (MongoUserProfileStore.CollectionName, "_id"),
         (MongoRescuerPaymentDetailsStore.CollectionName, "_id"),
         (MongoRescuerEligibilityStore.Grants, "_id"),
-        (MongoRescuerEligibilityStore.Events, "userId")
+        (MongoRescuerEligibilityStore.Events, "userId"),
+        (MongoOrderModerationStore.CollectionName, "ownerId")
     });
 }

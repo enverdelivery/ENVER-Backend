@@ -58,6 +58,14 @@
         "resolved": "4.0.1",
         "contentHash": "8CoAaZkniVekR1ycJyxn+hOz+6ZQCDPcoIsIs6ujd4WyFcBMlxGNU15Qb8Uxd4iO4UmOuETb0M6vzBbwX/mfLA=="
       },
+      "AWSSDK.BedrockRuntime": {
+        "type": "Transitive",
+        "resolved": "4.0.101.18",
+        "contentHash": "Ky9bC6TNgfyn8RQ5AGLhP/OKPWB2hDFpJErTV5hcL0cMsFlAfS5I3tM5oGasas8CoQ/8WV0XqOmYO+TH5b0/hw==",
+        "dependencies": {
+          "AWSSDK.Core": "[4.0.103, 5.0.0)"
+        }
+      },
       "AWSSDK.Core": {
         "type": "Transitive",
         "resolved": "4.0.103",
@@ -69,6 +77,14 @@
         "contentHash": "AFK7WXW9Isrxv2KZ/7pfRrTo5ygWfDzzyxHn1qa+dW9V1TB+4KH33Wscx3jE/FDMfA3ZU6ejHKl4v3aINEbqVg==",
         "dependencies": {
           "AWSSDK.Core": "[4.0.102.18, 5.0.0)"
+        }
+      },
+      "AWSSDK.Rekognition": {
+        "type": "Transitive",
+        "resolved": "4.0.101.12",
+        "contentHash": "ihN+IRAGdCBrbOsVcs2MZO27weKWF/aDy/uaaBO+fhwAJzFaYzjRyau9NSqMAtnOsvamT8Duh3u9PKBug1wHFw==",
+        "dependencies": {
+          "AWSSDK.Core": "[4.0.103, 5.0.0)"
         }
       },
       "AWSSDK.S3": {
@@ -672,7 +688,9 @@
       "enver.api": {
         "type": "Project",
         "dependencies": {
+          "AWSSDK.BedrockRuntime": "[4.0.101.18, )",
           "AWSSDK.DynamoDBv2": "[4.0.110.1, )",
+          "AWSSDK.Rekognition": "[4.0.101.12, )",
           "AWSSDK.S3": "[4.0.104.12, )",
           "Microsoft.AspNetCore.Authentication.JwtBearer": "[10.0.14, )",
           "Microsoft.AspNetCore.OpenApi": "[10.0.14, )",
