@@ -18,7 +18,7 @@ public sealed class MongoOrderStore(IMongoDatabase database, MongoDbOptions opti
     private readonly SemaphoreSlim indexGate = new(1);
     private volatile bool indexesReady;
 
-    private async Task EnsureIndexesAsync(CancellationToken token)
+    internal async Task EnsureIndexesAsync(CancellationToken token)
     {
         if (indexesReady) return;
         await indexGate.WaitAsync(token);
@@ -59,10 +59,15 @@ public sealed class MongoOrderStore(IMongoDatabase database, MongoDbOptions opti
     public Task<OrderStoreResult<OrderCreation>> FindCreationAsync(Guid owner, Guid key, RequestBudget budget) =>
         RunAsync<OrderCreation>(async token =>
         {
-            var row = await collection.Find(Filter.Eq(x => x.OwnerId, owner) & Filter.Eq(x => x.IdempotencyKey, key))
+            var row = await collection.WithReadPreference(ReadPreference.Primary).WithReadConcern(ReadConcern.Majority)
+                .Find(Filter.Eq(x => x.OwnerId, owner) & Filter.Eq(x => x.IdempotencyKey, key))
                 .FirstOrDefaultAsync(token);
             return row is null ? null : new(row.ToOrder(), row.IdempotencyKey, row.Fingerprint);
         }, budget);
+
+    internal Task InsertModeratedAsync(IClientSessionHandle session, OrderCreation creation, string? mediaVersion, CancellationToken token) =>
+        collection.InsertOneAsync(session, OrderDocument.From(creation with
+        { Order = creation.Order with { ModeratedMediaVersion = mediaVersion } }), cancellationToken: token);
 
     public async Task<OrderStoreResult<Order>> InsertAsync(OrderCreation creation, RequestBudget budget)
     {

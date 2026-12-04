@@ -2,6 +2,15 @@
   "version": 1,
   "dependencies": {
     "net10.0": {
+      "AWSSDK.BedrockRuntime": {
+        "type": "Direct",
+        "requested": "[4.0.101.18, )",
+        "resolved": "4.0.101.18",
+        "contentHash": "Ky9bC6TNgfyn8RQ5AGLhP/OKPWB2hDFpJErTV5hcL0cMsFlAfS5I3tM5oGasas8CoQ/8WV0XqOmYO+TH5b0/hw==",
+        "dependencies": {
+          "AWSSDK.Core": "[4.0.103, 5.0.0)"
+        }
+      },
       "AWSSDK.DynamoDBv2": {
         "type": "Direct",
         "requested": "[4.0.110.1, )",
@@ -9,6 +18,15 @@
         "contentHash": "AFK7WXW9Isrxv2KZ/7pfRrTo5ygWfDzzyxHn1qa+dW9V1TB+4KH33Wscx3jE/FDMfA3ZU6ejHKl4v3aINEbqVg==",
         "dependencies": {
           "AWSSDK.Core": "[4.0.102.18, 5.0.0)"
+        }
+      },
+      "AWSSDK.Rekognition": {
+        "type": "Direct",
+        "requested": "[4.0.101.12, )",
+        "resolved": "4.0.101.12",
+        "contentHash": "ihN+IRAGdCBrbOsVcs2MZO27weKWF/aDy/uaaBO+fhwAJzFaYzjRyau9NSqMAtnOsvamT8Duh3u9PKBug1wHFw==",
+        "dependencies": {
+          "AWSSDK.Core": "[4.0.103, 5.0.0)"
         }
       },
       "AWSSDK.S3": {

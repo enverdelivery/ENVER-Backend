@@ -43,6 +43,7 @@ public sealed record Order(Guid Id, Guid OwnerId, Guid? RescuerId, string Reques
 {
     public const string V1Currency = "MXN";
     public OrderDeliveryProgress? Delivery { get; init; }
+    internal string? ModeratedMediaVersion { get; init; }
     public bool IsParticipant(Guid viewer) => viewer == OwnerId || viewer == RescuerId;
     public bool IsVisibleTo(Guid viewer) => Status == OrderStatus.Published || IsParticipant(viewer);
 }

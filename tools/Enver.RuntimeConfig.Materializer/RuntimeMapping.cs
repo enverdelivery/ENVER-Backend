@@ -13,7 +13,7 @@ internal static class RuntimeMapping
     internal const string MediaBucketOwner = "926925605666";
 
     internal static JsonObject Map(IReadOnlyDictionary<string, string> payloads, DeliveryTrace? trace = null,
-        bool enrollmentEnabled = false)
+        bool enrollmentEnabled = false, ModerationMaterialization? moderation = null)
     {
         trace ??= new();
         try
@@ -86,6 +86,7 @@ internal static class RuntimeMapping
             result["MongoDb"]!["ConnectionString"] = uri;
             result["Jwt"] = new JsonObject { ["ActiveKid"] = activeKid, ["Keys"] = ring };
             result["RateLimiting"]!["PseudonymizationKeyBase64"] = hmacKey;
+            result["AiModeration"] = ModerationMaterialization.Map(result["Media"]!["Region"]!.GetValue<string>(), moderation);
             return result;
         }
         catch (Exception error) { throw DeliveryFailure.Wrap(error); }

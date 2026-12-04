@@ -20,7 +20,15 @@ var good = new Dictionary<string, string>
     ["jwt"] = JsonSerializer.Serialize(new { activeKid = "local", keys = new[] { new { kid = "local", keyBase64 = Convert.ToBase64String(Enumerable.Repeat((byte)2, 32).ToArray()) } } })
 };
 var runtime = await Enver.RuntimeConfig.Materializer.Program.MapAndValidate(new FakeReader(good), default);
-Assert(runtime.Count == 8);
+Assert(runtime.Count == 9);
+Assert(runtime["AiModeration"]?["Enabled"]?.GetValue<bool>() == false);
+Assert(runtime["AiModeration"]?["Text"]?["Region"]?.GetValue<string>() == runtime["Media"]?["Region"]?.GetValue<string>());
+Assert(runtime["AiModeration"]?["Image"]?["ModelVersion"]?.GetValue<string>() == "7.0");
+var moderation = ModerationMaterialization.Parse("fixture-v1", "fixture1", "7", "80.5");
+var withModeration = await Enver.RuntimeConfig.Materializer.Program.MapAndValidate(new FakeReader(good), default, moderation: moderation);
+Assert(withModeration["AiModeration"]?["Enabled"]?.GetValue<bool>() == true);
+Assert(withModeration["AiModeration"]?["Text"]?["GuardrailVersion"]?.GetValue<string>() == "7");
+Assert(withModeration["AiModeration"]?["Image"]?["MinConfidence"]?.GetValue<float>() == 80.5f);
 Assert(runtime["RateLimiting"]!["MaxActivePartitions"]!.GetValue<int>() == 5000);
 Assert(runtime["AuthenticationComposition"]!["QuotaGeneration"]!.GetValue<string>() == RuntimeMapping.Generation);
 Assert(runtime["Redis"]!["NamespacePrefix"]!.GetValue<string>() == "enver:development");

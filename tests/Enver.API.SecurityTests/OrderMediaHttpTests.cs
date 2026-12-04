@@ -4,6 +4,8 @@ using Enver.API.Controllers;
 using Enver.API.Features.Authentication.Application.Ports;
 using Enver.API.Features.Authentication.Core;
 using Enver.API.Features.Media;
+using Enver.API.Features.ContentModeration;
+using Enver.Testing;
 using Enver.API.Features.Orders.Application;
 using Enver.API.Features.Orders.Core;
 using Enver.API.Features.Users.Application;
@@ -31,6 +33,9 @@ public sealed partial class TokenValidationTests
             services.AddSingleton<IMediaUploadSigner>(data);
             services.AddSingleton<IOrderMediaStorage>(data);
             services.AddSingleton<IOrderStore>(data);
+            services.AddSingleton<IOrderModerationStore>(data);
+            new ModerationProviderFake().Register(services);
+            services.AddScoped<OrderModeration>();
             services.AddSingleton(TimeProvider.System);
             services.AddSingleton(new OrderCursor(Convert.ToBase64String(new byte[32])));
             services.AddSingleton(Options.Create(new MediaOptions { MaxReservationsPerWindow = 10, ReservationWindowMinutes = 10 }));
@@ -44,7 +49,7 @@ public sealed partial class TokenValidationTests
         var mediaId = await Presign();
         var staging = data.Reservations[mediaId].ObjectKey;
         var valid = new MediaObject("image/png", 20, "etag", null, null);
-        await Reject(owner, Guid.NewGuid(), key, 404, "not_found");
+        await Reject(owner, Guid.NewGuid(), Guid.NewGuid(), 404, "not_found");
         await Reject(stranger, mediaId, key, 404, "not_found");
         Assert.Equal(0, data.Heads);
         await Reject(owner, mediaId, key, 409, "media_not_usable");
@@ -68,6 +73,41 @@ public sealed partial class TokenValidationTests
         Assert.Empty(data.Orders);
 
         data.Objects[staging] = valid;
+        var copyCanceled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var copyStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        data.OnCopy = async token =>
+        {
+            copyStarted.TrySetResult();
+            try { await Task.Delay(Timeout.InfiniteTimeSpan, token); }
+            finally { copyCanceled.TrySetResult(); }
+        };
+        using (var client = host.Server.CreateClient())
+        using (var disconnect = new CancellationTokenSource())
+        using (var request = new HttpRequestMessage(HttpMethod.Post, root)
+        {
+            Content = new StringContent(Body(mediaId), Encoding.UTF8, "application/json")
+        })
+        {
+            request.Headers.Add("Authorization", "Bearer " + host.Issuer.Issue(owner.Id).AccessToken!);
+            request.Headers.Add("Idempotency-Key", key.ToString("D"));
+            var pending = client.SendAsync(request, disconnect.Token);
+            try
+            {
+                await copyStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                await disconnect.CancelAsync();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => { using var response = await pending; });
+                await copyCanceled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            finally { await disconnect.CancelAsync(); }
+        }
+        Assert.Empty(data.Orders);
+        Assert.Equal(0, data.FinishedCopies);
+
+        data.OnCopy = token => Task.Delay(Timeout.InfiniteTimeSpan, token);
+        await Reject(owner, mediaId, key, 503, "temporarily_unavailable");
+        Assert.Empty(data.Orders);
+        Assert.Equal(0, data.FinishedCopies);
+        data.OnCopy = null;
         data.DropCopy = true;
         await Reject(owner, mediaId, key, 503, "temporarily_unavailable");
         Assert.Empty(data.Orders);
@@ -79,7 +119,6 @@ public sealed partial class TokenValidationTests
         data.Reservations[mediaId] = reservation with { CreatedAt = reservation.CreatedAt.AddMinutes(-10), UploadExpiresAt = reservation.UploadExpiresAt.AddMinutes(-10) };
         await Reject(owner, mediaId, Guid.NewGuid(), 409, "media_not_usable");
         data.LoseInsertReply = true;
-        await Reject(owner, mediaId, key, 503, "temporarily_unavailable");
         using var created = await Reply(await Send(owner, HttpMethod.Post, root, Body(mediaId), key), 200);
         var id = created.RootElement.GetProperty("id").GetGuid();
         var path = $"{root}/{id:D}";
@@ -155,7 +194,8 @@ public sealed partial class TokenValidationTests
         signs = data.Signs;
         data.LoseInsertReply = true;
         var noPhotoKey = Guid.NewGuid();
-        using (var uncertain = await Send(owner, HttpMethod.Post, root, Body(null), noPhotoKey)) Assert.Equal(503, (int)uncertain.StatusCode);
+        using (var uncertain = await Reply(await Send(owner, HttpMethod.Post, root, Body(null), noPhotoKey), 200))
+            Assert.Equal(JsonValueKind.Null, uncertain.RootElement.GetProperty("imageUrl").ValueKind);
         using (var noPhoto = await Reply(await Send(owner, HttpMethod.Post, root, Body(null), noPhotoKey), 200))
             Assert.Equal(JsonValueKind.Null, noPhoto.RootElement.GetProperty("imageUrl").ValueKind);
         using (var noPhoto = await Reply(await Send(owner, HttpMethod.Post, root, Body(null), Guid.NewGuid()), 201))
@@ -191,19 +231,21 @@ public sealed partial class TokenValidationTests
     }
 
     private sealed class MediaOrderFixture(params User[] accounts) : IUserStore, IMediaReservationStore, IOrderMediaReservations,
-        IMediaUploadSigner, IOrderMediaStorage, IOrderStore
+        IMediaUploadSigner, IOrderMediaStorage, IOrderStore, IOrderModerationStore
     {
         public readonly Dictionary<Guid, MediaReservation> Reservations = [];
         public readonly Dictionary<string, MediaObject> Objects = [];
         public readonly Dictionary<(Guid, Guid), OrderCreation> Orders = [];
-        public int Copies, Heads, Signs;
+        public int Copies, Heads, Signs, FinishedCopies;
+        public Func<CancellationToken, Task>? OnCopy;
         public bool DropCopy, FailInsert, LoseInsertReply, MaskMissingFinalAsForbidden, FailReadSigning;
         public Guid? ReadBlocked;
         public Action? OnReadSigning;
         public Task<MediaLookup> CheckActiveOwnerAsync(Guid owner, RequestBudget budget) =>
             Task.FromResult(ReadBlocked != owner && accounts.Any(u => u.Id == owner && u.Status == UserStatus.Active) ? MediaLookup.Found : MediaLookup.AccessDenied);
         public Task<bool> StartCopyAsync(Guid owner, Guid mediaId, Guid attempt, DateTime startedAt, RequestBudget budget) => Task.FromResult(true);
-        public Task FinishCopyAsync(Guid owner, Guid mediaId, Guid attempt, MediaCopyOutcome outcome, RequestBudget budget) => Task.CompletedTask;
+        public Task FinishCopyAsync(Guid owner, Guid mediaId, Guid attempt, MediaCopyOutcome outcome, RequestBudget budget)
+        { FinishedCopies++; return Task.CompletedTask; }
 
         public ValueTask<UserReadResult> FindByIdAsync(Guid id, RequestBudget budget) => ValueTask.FromResult(accounts.SingleOrDefault(u => u.Id == id) is { } user
             ? new UserReadResult(UserReadStatus.Found, user) : new(UserReadStatus.NotFound));
@@ -216,19 +258,21 @@ public sealed partial class TokenValidationTests
         public Task<SignedMediaUpload?> SignAsync(MediaReservation reservation, CancellationToken token) => Task.FromResult<SignedMediaUpload?>(
             new("https://media.invalid", new Dictionary<string, string> { ["key"] = reservation.ObjectKey }));
         public Task<(MediaLookup, MediaReservation?)> FindOwnedAsync(Guid mediaId, Guid owner, RequestBudget budget) => Task.FromResult(
-            Reservations.TryGetValue(mediaId, out var value) && value.OwnerId == owner ? (MediaLookup.Found, (MediaReservation?)value) : (MediaLookup.Missing, null));
+            Reservations.TryGetValue(mediaId, out var value) && value.OwnerId == owner
+                ? (MediaLookup.Found, (MediaReservation?)(value with { Managed = true, UploadCompleted = true })) : (MediaLookup.Missing, null));
         public Task<(MediaLookup, MediaObject?)> HeadAsync(string key, CancellationToken token)
         {
             Heads++;
             var missing = MaskMissingFinalAsForbidden && key.StartsWith("orders/", StringComparison.Ordinal) ? MediaLookup.AccessDenied : MediaLookup.Missing;
             return Task.FromResult(Objects.TryGetValue(key, out var obj) ? (MediaLookup.Found, (MediaObject?)obj) : (missing, null));
         }
-        public Task<MediaCopyOutcome> CopyIfAbsentAsync(string source, string target, MediaObject verified, string attachment, CancellationToken token)
+        public async Task<MediaCopyOutcome> CopyIfAbsentAsync(string source, string target, MediaObject verified, string attachment, CancellationToken token)
         {
+            if (OnCopy is { } wait) await wait(token);
             if (DropCopy) DropCopy = false;
-            else if (Objects.GetValueOrDefault(source) == verified && Objects.TryAdd(target, verified with { Attachment = attachment }))
-            { Copies++; return Task.FromResult(MediaCopyOutcome.Completed); }
-            return Task.FromResult(MediaCopyOutcome.Rejected);
+            else if (Objects.GetValueOrDefault(source) == verified && Objects.TryAdd(target, verified with { Attachment = attachment, VersionId = "fixture-version" }))
+            { Copies++; return MediaCopyOutcome.Completed; }
+            return MediaCopyOutcome.Rejected;
         }
         public Task<IReadOnlyDictionary<string, string>?> SignReadsAsync(IReadOnlyList<string> keys, CancellationToken token)
         {
@@ -237,6 +281,20 @@ public sealed partial class TokenValidationTests
             return Task.FromResult<IReadOnlyDictionary<string, string>?>(FailReadSigning ? null : keys.ToDictionary(k => k, k => $"https://media.invalid/{k}?signed={Signs}"));
         }
         public Task<OrderStoreResult<OrderCreation>> FindCreationAsync(Guid owner, Guid key, RequestBudget budget) => Result(Orders.GetValueOrDefault((owner, key)));
+        public async Task<string?> SignVersionAsync(ModerationImage image, CancellationToken token)
+        {
+            Assert.Equal("fixture-version", image.VersionId);
+            return (await SignReadsAsync([image.Key], token))?.GetValueOrDefault(image.Key);
+        }
+        public Task<OrderStoreResult<ModerationReceipt>> ReadAsync(Guid owner, Guid key, RequestBudget budget) => Result<ModerationReceipt>(null);
+        public Task<OrderStoreResult<ModerationReceipt>> ClaimAsync(Guid owner, Guid key, string fingerprint, string policy,
+            DateTime now, RequestBudget budget) => Result(new ModerationReceipt(fingerprint, ContentModerationStatus.Pending,
+                Guid.NewGuid(), now.AddSeconds(10), policy));
+        public Task<bool> RejectAsync(OrderCreation creation, ModerationReceipt claim, ModerationDecision text,
+            ModerationDecision? image, string? version, DateTime now, RequestBudget budget) => throw new NotSupportedException();
+        public Task<OrderStoreResult<Order>> PublishAsync(OrderCreation creation, ModerationReceipt claim, ModerationDecision text,
+            ModerationDecision? image, string? version, DateTime now, RequestBudget budget) =>
+            InsertAsync(creation with { Order = creation.Order with { ModeratedMediaVersion = version } }, budget);
         public Task<OrderStoreResult<Order>> InsertAsync(OrderCreation value, RequestBudget budget)
         {
             if (FailInsert) { FailInsert = false; return Task.FromResult(new OrderStoreResult<Order>(OrderStoreStatus.Unavailable)); }

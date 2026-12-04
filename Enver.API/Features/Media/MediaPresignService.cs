@@ -18,7 +18,10 @@ public sealed class MediaOptions
 
 public enum MediaStatus { Pending, Ready, Rejected }
 public sealed record MediaReservation(Guid MediaId, Guid OwnerId, string ObjectKey, string ContentType,
-    MediaStatus Status, DateTime CreatedAt, DateTime UploadExpiresAt, bool Managed = false);
+    MediaStatus Status, DateTime CreatedAt, DateTime UploadExpiresAt, bool Managed = false)
+{
+    internal bool UploadCompleted { get; init; }
+}
 public enum QuotaOutcome { Granted, Exceeded, Unavailable }
 public interface IMediaReservationStore
 {

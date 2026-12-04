@@ -1,4 +1,5 @@
 using Enver.API.Configuration;
+using Enver.API.Features.ContentModeration;
 using Enver.API.Features.Orders.Application;
 using Enver.API.Infrastructure.MongoDB;
 using Microsoft.Extensions.Options;
@@ -10,8 +11,13 @@ internal static class OrdersServiceCollectionExtensions
 {
     internal static void AddOrders(this IServiceCollection services)
     {
-        services.AddSingleton<IOrderStore>(sp => new MongoOrderStore(sp.GetRequiredService<IMongoDatabase>(),
+        services.AddSingleton(sp => new MongoOrderStore(sp.GetRequiredService<IMongoDatabase>(),
             sp.GetRequiredService<IOptions<MongoDbOptions>>().Value));
+        services.AddSingleton<IOrderStore>(sp => sp.GetRequiredService<MongoOrderStore>());
+        services.AddSingleton<IOrderModerationStore>(sp => new MongoOrderModerationStore(sp.GetRequiredService<IMongoDatabase>(),
+            sp.GetRequiredService<IOptions<MongoDbOptions>>().Value, sp.GetRequiredService<MongoOrderStore>()));
+        services.AddModerationProviders();
+        services.AddScoped<OrderModeration>();
         // La raíz runtime ya es común a las réplicas; el cursor usa su propia derivación, no claves JWT.
         services.AddSingleton(sp => new OrderCursor(sp.GetRequiredService<IOptions<RateLimitingOptions>>().Value.PseudonymizationKeyBase64));
         services.AddScoped<OrderService>();

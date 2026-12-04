@@ -37,7 +37,7 @@ public sealed class OrdersController(OrderService orders, OrderCursor cursors, O
     {
         if (HttpContext.Features.Get<ValidatedJwtIdentity>() is not { } identity || !OrderInput.TryId(identity.Subject, out var viewer))
         { await ApiProblemDetails.TryWriteAsync(HttpContext, 401); return; }
-        using var budget = new RequestBudget(3000, HttpContext.RequestAborted);
+        using var budget = new RequestBudget(operation == Operation.Create ? 8000 : 3000, HttpContext.RequestAborted);
         try
         {
             var (outcome, account) = await orders.AuthenticateAccountAsync(viewer, budget);
@@ -165,10 +165,12 @@ public sealed class OrdersController(OrderService orders, OrderCursor cursors, O
                 ? "El estado actual no permite cancelar el pedido." : "El estado actual no permite esta transición."),
             OrderOutcome.IdempotencyConflict => (409, "Conflict", "idempotency_conflict", "La clave ya se usó con otros datos."),
             OrderOutcome.MediaNotUsable => (409, "Conflict", "media_not_usable", "La imagen no está disponible para este pedido."),
+            OrderOutcome.ContentRejected => (422, "Unprocessable Content", "content_rejected", "El contenido no cumple con las políticas de publicación."),
             _ => throw new ArgumentOutOfRangeException(nameof(outcome))
         };
         if (Response.HasStarted || HttpContext.RequestAborted.IsCancellationRequested) return;
         Response.StatusCode = status;
+        if (status == 422) Response.Headers.CacheControl = "no-store";
         var problem = new ProblemDetails { Type = "about:blank", Status = status, Title = title, Detail = detail };
         problem.Extensions["code"] = code;
         problem.Extensions["traceId"] = RequestContextMiddleware.GetOrCreateTraceId(HttpContext);

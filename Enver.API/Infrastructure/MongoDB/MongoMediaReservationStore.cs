@@ -158,7 +158,11 @@ public sealed class MongoMediaReservationStore(IMongoDatabase database, MongoDbO
             if (row is null) return (MediaLookup.Missing, null);
             return (MediaLookup.Found, new(mediaId, owner, row["objectKey"].AsString, row["contentType"].AsString,
                 row["status"].AsString == "pending" ? MediaStatus.Pending : MediaStatus.Rejected,
-                row["createdAt"].AsBsonDateTime.ToUniversalTime(), row["uploadExpiresAt"].AsBsonDateTime.ToUniversalTime(), row.GetValue(Managed, false).AsBoolean));
+                row["createdAt"].AsBsonDateTime.ToUniversalTime(), row["uploadExpiresAt"].AsBsonDateTime.ToUniversalTime(), row.GetValue(Managed, false).AsBoolean)
+            {
+                UploadCompleted = row.GetValue(UploadAttempt, BsonNull.Value) is BsonDocument upload &&
+                    upload.GetValue("state", BsonNull.Value) == CopyCompleted
+            });
         }
         catch (Exception ex) when (ex is MongoException or TimeoutException or OperationCanceledException or
             FormatException or InvalidCastException or KeyNotFoundException or ArgumentOutOfRangeException)

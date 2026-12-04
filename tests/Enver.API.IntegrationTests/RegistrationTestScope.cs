@@ -107,6 +107,7 @@ internal sealed class RegistrationTestScope : IAsyncDisposable
                 services.AddSingleton(p => new StoreProbe((IUserStore)store.ImplementationFactory!(p)));
                 services.AddSingleton<IUserStore>(p => p.GetRequiredService<StoreProbe>());
             }
+            new ModerationProviderFake().Register(services);
             configureServices?.Invoke(services);
         }));
         hosts.Add(host);

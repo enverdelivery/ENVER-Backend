@@ -35,6 +35,9 @@ public sealed class AccountDeletionHttpContractTests(AuthenticationDependenciesF
         var peerImage = await ReserveAsync(scope, peer, setup);
         var peerKeys = SeedVersions(storage, peer, peerImage);
         var historical = await OrderAsync(scope, subject, peer, OrderStatus.Completed, image, setup);
+        var orderRows = Rows(scope, MongoOrderStore.CollectionName);
+        Assert.Equal(1, (await orderRows.UpdateOneAsync(Id(historical),
+            Builders<BsonDocument>.Update.Set("moderatedMediaVersion", "fixture-version"), cancellationToken: ct)).ModifiedCount);
         var exclusive = await OrderAsync(scope, subject, null, OrderStatus.Published, null, setup);
         var reportId = Guid.NewGuid();
         var ratingId = Guid.NewGuid();
@@ -55,6 +58,8 @@ public sealed class AccountDeletionHttpContractTests(AuthenticationDependenciesF
             await Rows(scope, collection).InsertManyAsync(new[] { subject, peer }.Select(id =>
                 new BsonDocument { { field, Uuid(id) }, { "synthetic", "private fixture data" } }), cancellationToken: ct);
         }
+        var receipts = Rows(scope, MongoOrderModerationStore.CollectionName);
+        Assert.Equal(1, await receipts.CountDocumentsAsync(new BsonDocument("ownerId", Uuid(subject)), cancellationToken: ct));
 
         using (var noAuth = await scope.Client.DeleteAsync(Me, ct)) Assert.Equal(HttpStatusCode.Unauthorized, noAuth.StatusCode);
         using (var body = await DeleteAsync(scope, jwt, payload: $$"""{"sub":"{{peer:D}}"}"""))
@@ -68,6 +73,8 @@ public sealed class AccountDeletionHttpContractTests(AuthenticationDependenciesF
 
         using (var response = await DeleteAsync(scope, jwt)) await Assert204Async(response);
         await AssertRemovedAsync(scope, subject, ct);
+        Assert.Equal(0, await receipts.CountDocumentsAsync(new BsonDocument("ownerId", Uuid(subject)), cancellationToken: ct));
+        Assert.Equal(1, await receipts.CountDocumentsAsync(new BsonDocument("ownerId", Uuid(peer)), cancellationToken: ct));
         foreach (var (collection, field) in MongoAccountDeletionStore.PrivateData)
             Assert.Equal(1, await Rows(scope, collection).CountDocumentsAsync(new BsonDocument(field, Uuid(peer)), cancellationToken: ct));
         await AssertStateAsync(scope, peer, DeletionAccountState.Active, ct);
@@ -85,6 +92,7 @@ public sealed class AccountDeletionHttpContractTests(AuthenticationDependenciesF
         Assert.Null(order.Location.Detail);
         Assert.Null(order.SpecialInstructions);
         Assert.Null(order.MediaId);
+        Assert.False((await orderRows.Find(Id(historical)).SingleAsync(ct)).Contains("moderatedMediaVersion"));
         Assert.Equal(peer, order.Delivery?.Accepted?.ActorId);
         Assert.Equal(order.OwnerId, order.Delivery?.Completed?.ActorId);
         var report = await reports.Find(Id(reportId)).SingleAsync(ct);
