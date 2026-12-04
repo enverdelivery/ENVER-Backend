@@ -8,7 +8,7 @@ using Microsoft.Extensions.Options;
 
 namespace Enver.API.Infrastructure.Aws;
 
-public sealed class S3OrderMediaStorage(IOptions<MediaOptions> options, IMediaSigningCredentials credentials, TimeProvider clock) : IOrderMediaStorage, IAccountMediaVersionCleanup, IManagedMediaStorage, IManagedUploadEvidence
+public sealed class S3OrderMediaStorage(IOptions<MediaOptions> options, IMediaSigningCredentials credentials, TimeProvider clock) : IOrderMediaStorage, IAccountMediaVersionCleanup, IAccountMediaVersionAbsence, IManagedMediaStorage, IManagedUploadEvidence
 {
     public const int ReadLifetimeSeconds = 300;
     private const string Marker = "x-amz-meta-enver-attachment";
@@ -49,6 +49,19 @@ public sealed class S3OrderMediaStorage(IOptions<MediaOptions> options, IMediaSi
         }
         catch (Exception ex) when (ex is AmazonClientException or TimeoutException or OperationCanceledException or IOException or HttpRequestException)
         { return MediaCleanupOutcome.Unavailable; }
+    }
+
+    async Task<bool> IAccountMediaVersionAbsence.ConfirmAbsentAsync(string key, CancellationToken token)
+    {
+        if (string.IsNullOrWhiteSpace(key)) return false;
+        try
+        {
+            using var client = await OpenAsync(token);
+            return client is not null && await ListExactAsync(client, options.Value.BucketName!,
+                options.Value.ExpectedBucketOwner!, key, token) is { Count: 0 };
+        }
+        catch (Exception ex) when (ex is AmazonServiceException or AmazonClientException or TimeoutException or OperationCanceledException or IOException or HttpRequestException)
+        { return false; }
     }
 
     internal static async Task<MediaCleanupOutcome> DeleteExactAsync(IAmazonS3 client, string bucket, string owner,

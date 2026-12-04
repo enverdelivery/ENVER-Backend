@@ -12,7 +12,6 @@ internal interface IAccountDeletionPreflight
 }
 
 // A complete implementation must recheck admission at its serialization point.
-// No provider is registered until all required data and writer guards are covered.
 internal interface ICompleteAccountPurge
 {
     Task<AccountDeletionOutcome> ExecuteAsync(Guid subject, CancellationToken token);

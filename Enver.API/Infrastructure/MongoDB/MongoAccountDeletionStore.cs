@@ -28,7 +28,7 @@ internal sealed class MongoAccountDeletionStore(IMongoDatabase database, MongoDb
         };
     }
 
-    private static FilterDefinition<OrderDocument> ActiveDelivery(Guid subject)
+    internal static FilterDefinition<OrderDocument> ActiveDelivery(Guid subject)
     {
         var filter = Builders<OrderDocument>.Filter;
         var participant = filter.Eq(x => x.OwnerId, subject) | filter.Eq(x => x.RescuerId, (Guid?)subject);
@@ -40,7 +40,6 @@ internal sealed class MongoAccountDeletionStore(IMongoDatabase database, MongoDb
             .WithReadPreference(ReadPreference.Primary).WithReadConcern(ReadConcern.Majority)
             .Find(ActiveDelivery(subject)).AnyAsync(token);
 
-    // Not invoked by the public endpoint until a complete synchronous purge is available.
     internal Task<Admission> TryLockAsync(Guid subject, CancellationToken token, Func<CancellationToken, Task>? afterPreflight = null,
         Func<IClientSessionHandle, CancellationToken, Task>? commit = null) => boundary.RunAsync(async (session, ct) =>
     {
@@ -86,11 +85,11 @@ internal sealed class MongoAccountDeletionStore(IMongoDatabase database, MongoDb
                 .DeleteManyAsync(session, Builders<BsonDocument>.Filter.Eq(field, Uuid(subject)), cancellationToken: token);
     }
 
-    private static readonly (string Collection, string Field)[] PrivateData =
-    [
+    internal static IReadOnlyList<(string Collection, string Field)> PrivateData { get; } = Array.AsReadOnly(new (string, string)[]
+    {
         (MongoUserProfileStore.CollectionName, "_id"),
         (MongoRescuerPaymentDetailsStore.CollectionName, "_id"),
         (MongoRescuerEligibilityStore.Grants, "_id"),
         (MongoRescuerEligibilityStore.Events, "userId")
-    ];
+    });
 }

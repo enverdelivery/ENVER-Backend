@@ -211,7 +211,8 @@ public sealed class AccountMediaDrainTests(AuthenticationDependenciesFixture fix
 
     private sealed class ObjectWritersQuiescent : IAccountDeletionDrain
     {
-        public Task<bool> ConfirmAsync(Guid subject, CancellationToken token) => Task.FromResult(true);
+        public Task<AccountDeletionDrainDecision> EvaluateAsync(Guid subject, IReadOnlyList<AccountDeletionDrainTarget> targets,
+            CancellationToken token) => Task.FromResult(AccountDeletionDrainDecision.Confirmed);
     }
 
     private sealed class Clock : TimeProvider

@@ -124,6 +124,26 @@ public sealed partial class TokenValidationTests
         using (var hidden = await Send(stranger, HttpMethod.Get, path)) Assert.Equal(404, (int)hidden.StatusCode);
         Assert.Equal(signs, data.Signs);
 
+        data.ReadBlocked = owner.Id;
+        using (var detail = await Reply(await Send(rescuer, HttpMethod.Get, path), 200))
+        {
+            Assert.Equal(JsonValueKind.Null, detail.RootElement.GetProperty("imageUrl").ValueKind);
+            Assert.Equal(JsonValueKind.Null, detail.RootElement.GetProperty("mediaId").ValueKind);
+        }
+        using (var assigned = await Reply(await Send(rescuer, HttpMethod.Get, root + "/assigned-to-me"), 200))
+            Assert.Equal(JsonValueKind.Null, Assert.Single(assigned.RootElement.GetProperty("items").EnumerateArray()).GetProperty("imageUrl").ValueKind);
+        Assert.Equal(signs, data.Signs);
+        data.ReadBlocked = null;
+        data.OnReadSigning = () => data.ReadBlocked = rescuer.Id;
+        using (var detail = await Reply(await Send(owner, HttpMethod.Get, path), 200))
+        {
+            Assert.Equal(JsonValueKind.Null, detail.RootElement.GetProperty("imageUrl").ValueKind);
+            Assert.Equal(JsonValueKind.Null, detail.RootElement.GetProperty("mediaId").ValueKind);
+        }
+        Assert.Equal(signs + 1, data.Signs);
+        data.OnReadSigning = null;
+        data.ReadBlocked = null;
+
         var secondMedia = await Presign();
         data.Objects[data.Reservations[secondMedia].ObjectKey] = valid;
         data.MaskMissingFinalAsForbidden = true;
@@ -178,8 +198,10 @@ public sealed partial class TokenValidationTests
         public readonly Dictionary<(Guid, Guid), OrderCreation> Orders = [];
         public int Copies, Heads, Signs;
         public bool DropCopy, FailInsert, LoseInsertReply, MaskMissingFinalAsForbidden, FailReadSigning;
+        public Guid? ReadBlocked;
+        public Action? OnReadSigning;
         public Task<MediaLookup> CheckActiveOwnerAsync(Guid owner, RequestBudget budget) =>
-            Task.FromResult(accounts.Any(u => u.Id == owner && u.Status == UserStatus.Active) ? MediaLookup.Found : MediaLookup.AccessDenied);
+            Task.FromResult(ReadBlocked != owner && accounts.Any(u => u.Id == owner && u.Status == UserStatus.Active) ? MediaLookup.Found : MediaLookup.AccessDenied);
         public Task<bool> StartCopyAsync(Guid owner, Guid mediaId, Guid attempt, DateTime startedAt, RequestBudget budget) => Task.FromResult(true);
         public Task FinishCopyAsync(Guid owner, Guid mediaId, Guid attempt, MediaCopyOutcome outcome, RequestBudget budget) => Task.CompletedTask;
 
@@ -211,6 +233,7 @@ public sealed partial class TokenValidationTests
         public Task<IReadOnlyDictionary<string, string>?> SignReadsAsync(IReadOnlyList<string> keys, CancellationToken token)
         {
             Signs++;
+            OnReadSigning?.Invoke();
             return Task.FromResult<IReadOnlyDictionary<string, string>?>(FailReadSigning ? null : keys.ToDictionary(k => k, k => $"https://media.invalid/{k}?signed={Signs}"));
         }
         public Task<OrderStoreResult<OrderCreation>> FindCreationAsync(Guid owner, Guid key, RequestBudget budget) => Result(Orders.GetValueOrDefault((owner, key)));

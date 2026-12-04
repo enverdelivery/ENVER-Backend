@@ -41,11 +41,12 @@ public sealed class OrderRewardController(OrderService orders, OrderRewardServic
             var result = await rewards.IncreaseAsync(account.Id, input, budget);
             if (result.Order is { } order)
             {
-                var urls = await media.SignVisibleAsync([order], actor, budget);
+                var attachment = (await media.ReadVisibleAsync([order], actor, budget)).GetValueOrDefault(order.Id);
+                if (attachment is null) order = order with { Draft = order.Draft with { MediaId = null } };
                 budget.ThrowIfCancellationRequested();
                 Response.StatusCode = OrderRewardContract.SuccessStatus;
                 await Response.WriteAsJsonAsync(OrderRewardContract.Success(order, actor,
-                    order.Draft.MediaId is { } mediaId ? urls.GetValueOrDefault(mediaId) : null), budget.Token);
+                    attachment?.ImageUrl), budget.Token);
                 outcome = result.Outcome == OrderRewardOutcome.Replay ? "replay" : "applied";
                 return;
             }

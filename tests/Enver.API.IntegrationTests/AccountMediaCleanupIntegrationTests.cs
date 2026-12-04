@@ -73,8 +73,9 @@ public sealed class AccountMediaCleanupIntegrationTests(AuthenticationDependenci
         var visible = await orderStore.FindVisibleAsync(order.Id, counterpart, budget);
         Assert.Equal(OrderStoreStatus.Confirmed, visible.Status);
         var signer = new OrderMediaService(store, fake, TimeProvider.System);
-        Assert.Contains(shared, (await signer.SignVisibleAsync([visible.Value!], counterpart, budget)).Keys);
-        Assert.Empty(await signer.SignVisibleAsync([visible.Value!], Guid.NewGuid(), budget));
+        // Preserve conflicting live references physically, but do not sign another owner's key.
+        Assert.Empty(await signer.ReadVisibleAsync([visible.Value!], counterpart, budget));
+        Assert.Empty(await signer.ReadVisibleAsync([visible.Value!], Guid.NewGuid(), budget));
 
         Assert.Equal(MediaCleanupOutcome.NotConfirmable, await Run(pending));
         Assert.True(await HasReservation(pending));
@@ -117,12 +118,19 @@ public sealed class AccountMediaCleanupIntegrationTests(AuthenticationDependenci
 
     private static BsonBinaryData Uuid(Guid id) => new(id, GuidRepresentation.Standard);
 
-    internal sealed class VersionedStorage : IAccountMediaVersionCleanup, IOrderMediaStorage, IManagedUploadEvidence
+    internal sealed class VersionedStorage : IAccountMediaVersionCleanup, IAccountMediaVersionAbsence, IOrderMediaStorage, IManagedUploadEvidence
     {
         internal Dictionary<string, List<string>> Versions { get; } = [];
         internal Dictionary<string, string> Faults { get; } = [];
         internal List<string> Calls { get; } = [];
         internal Dictionary<string, Guid> CommittedAttempts { get; } = [];
+        internal List<string> VerifiedKeys { get; } = [];
+        public Task<bool> ConfirmAbsentAsync(string key, CancellationToken token)
+        {
+            VerifiedKeys.Add(key);
+            return Task.FromResult(!Faults.ContainsKey(key) &&
+                (!Versions.TryGetValue(key, out var versions) || versions.Count == 0));
+        }
         public Task<bool> ConfirmCommittedAsync(string exactKey, Guid attempt, CancellationToken token) =>
             Task.FromResult(CommittedAttempts.TryGetValue(exactKey, out var confirmed) && confirmed == attempt);
         public Task<MediaCleanupOutcome> DeleteAndConfirmAbsentAsync(string key, CancellationToken token)

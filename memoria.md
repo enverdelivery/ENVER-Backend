@@ -1,5 +1,13 @@
 # Memoria de ENVER Backend
 
+**Spec 014 — matriz final post-enable PASS local.** `204` real y de cero bytes desde DI normal; Release sin errores ni advertencias, Unit 1048/1048, Security 272/272, Integration 421/421, Spec 014 focal 56/56 y T-DELACC-011 aislada 22/22. El Login de 512 bytes y los casos históricos de Integration pasaron en la matriz completa. G-ENR-05 intacto. Sin push, PR, AWS ni despliegue; la matriz acredita sólo la integración local. [Evidencia](specs/014-account-deletion/task.md#matriz-final-post-enable--pass-local).
+
+**Spec 014 — DI normal integrada localmente.** `Program` devolvió `204` real de cero bytes con `MongoCompleteAccountPurge`, MongoDB local y doble S3. Spec 014 focal 56/56, incluido T-DELACC-011 22/22 y HTTP con host estándar 6/6. Release limpio, Unit 1048/1048 y Login aislado 5/5. Security se detuvo por disco debajo de 1 GB; Integration completa post-enable no arrancó. Sin commit ni despliegue. [Evidencia post-enable](specs/014-account-deletion/task.md#integración-en-di-normal--204-confirmado-localmente-matriz-parcial).
+
+**Spec 014 — contrato funcional local PASS (6/6).** El DELETE por HTTP devolvió `204` real de cero bytes con el finalizador T-DELACC-011 y MongoDB local; se verificaron datos privados, historial compartido, Media exclusiva, `409`, `503`, identidad JWT y reintento desde checkpoint. El proveedor se conectó sólo en el host de pruebas; no se acredita activación ni se modificó AWS. [Evidencia](specs/014-account-deletion/task.md#validación-funcional-local-por-http--pass).
+
+**Spec 014 — gates de habilitación, estado parcial.** El proveedor real sigue fuera de DI. El ensayo local de dos réplicas pasó; el ensayo de 32 candidatos agotó 2 000 ms incluso sin latencia de S3, y los planes ganadores aún incluyen scans de historial. Se protege la emisión de adjuntos durante el lock sin afirmar revocación de URLs anteriores. Restore y rollback integral requieren evidencia adicional; la aceptación histórica se mantiene sólo para DEV/académico. [Matriz y procedimiento de salida](specs/014-account-deletion/task.md#revalidación-de-gates-de-habilitación-sin-conectar-di).
+
 ## Inicio local de Spec 014 — Eliminación de cuenta
 
 Sobre `8a273b7` (29 rutas previas), [Spec 014](specs/014-account-deletion/spec.md) adopta DELETE síncrono, `204` sólo tras purge completo. El primer bloque registra la ruta, comprueba entregas activas en ambos roles y prepara la etapa Mongo privada (perfil, pago y elegibilidad). Sin proveedor completo, una solicitud admisible recibe `503` sin ejecutar escrituras. Pendientes guardas transaccionales, historial y Media; sin habilitación operativa.
@@ -33,6 +41,12 @@ Dependencia 010/007 aclarada por el responsable: 010 puede implementarse y proba
 El gate local de candidata quedó **PARTIAL**: Release limpio, Unit 55/55, Security 85/85 e Integration 82/83. Reapareció un timeout de conexión Mongo durante `createIndexes` en el setup, antes de la carrera Accept vs. bloqueo. Sin staging, commit ni candidata publicable. [Resultados](specs/014-account-deletion/task.md).
 
 Revalidación posterior: **PASS local**. Salud, DDL y setup 10/10 cada uno; carrera 5/5; misma matriz 223/223, Release sin errores ni advertencias. No se reprodujo el timeout y su causa sigue sin confirmarse. Instrumentación de harness únicamente; no se inició 011, no se habilitó el `204` real ni se ejecutó push o despliegue. [Evidencia](specs/014-account-deletion/task.md).
+
+014 — evidencia administrativa posterior: PR #33 desplegado en ambos hosts saludables, misma candidata, sin emisión POST legacy nueva por verificación estática del código desplegado. No se acredita el cierre físico de grants/POST/copies previos. El cierre 011 se implementó localmente con verificación de ausencia y borrado atómico de cuenta y plan; sigue fuera de la composición HTTP normal. [Evidencia y gates pendientes](specs/014-account-deletion/task.md).
+
+014 — cierre legacy revisado: los 300 s limitan el grant, no la terminación del POST/CopyObject remoto. El cierre local exige atestación de ambas claves exactas antes de 010 y al verificar 011; ni un checkpoint completado ni un listado vacío la sustituyen. No existe proveedor de evidencia operativa; el `204` real sigue deshabilitado. [Flujo histórico y gates](specs/014-account-deletion/task.md#revisión-del-cierre-legacy-después-del-rollout).
+
+014 — decisión posterior del responsable: **ACCEPTED LEGACY MIGRATION RISK** sólo en DEV/académico tras el corte administrativamente confirmado a la candidata Managed PUT en ambos hosts. Sin ACK histórico de POST/CopyObject ni garantía de drenaje de AWS. La excepción local distingue reservas legacy propias vencidas de intentos actuales y de reservas ajenas; no sustituye la comprobación de ausencia por clave y versión, incluida en el retry sobre checkpoint completado. Sin registro en DI ni `204` real; los demás gates siguen independientes. [Alcance y verificación](specs/014-account-deletion/task.md#cutover-controlado-devacadémico--accepted-legacy-migration-risk).
 
 ## Inventario V1 de la rama integrada
 

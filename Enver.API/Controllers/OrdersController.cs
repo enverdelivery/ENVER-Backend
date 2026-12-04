@@ -78,14 +78,15 @@ public sealed class OrdersController(OrderService orders, OrderCursor cursors, O
             }
 
             if (result.Order is not { } order) { await WriteErrorAsync(result.Outcome, operation); return; }
-            var urls = await media.SignVisibleAsync([order], viewer, budget);
+            var attachment = (await media.ReadVisibleAsync([order], viewer, budget)).GetValueOrDefault(order.Id);
+            if (attachment is null) order = order with { Draft = order.Draft with { MediaId = null } };
             budget.ThrowIfCancellationRequested();
             if (result.Outcome == OrderOutcome.Created)
             {
                 Response.StatusCode = StatusCodes.Status201Created;
                 Response.Headers.Location = $"{Request.PathBase}/api/v1/orders/{order.Id:D}";
             }
-            await Response.WriteAsJsonAsync(OrderDetail.From(order, viewer, order.Draft.MediaId is { } mediaId ? urls.GetValueOrDefault(mediaId) : null), budget.Token);
+            await Response.WriteAsJsonAsync(OrderDetail.From(order, viewer, attachment?.ImageUrl), budget.Token);
         }
         catch (OperationCanceledException) when (budget.Cause != BudgetCancellationCause.None)
         { await ApiProblemDetails.TryWriteAsync(HttpContext, 503); }
@@ -110,9 +111,9 @@ public sealed class OrdersController(OrderService orders, OrderCursor cursors, O
         if (result is not { Status: OrderStoreStatus.Confirmed, Value: { } data }) { await WriteErrorAsync(OrderOutcome.Unavailable); return; }
         var next = data.Count > limit ? cursors.Encode(listing, viewer, new(data[limit - 1].CreatedAt, data[limit - 1].Id)) : null;
         var page = data.Take(limit).ToArray();
-        var urls = await media.SignVisibleAsync(page, viewer, budget);
+        var attachments = await media.ReadVisibleAsync(page, viewer, budget);
         budget.ThrowIfCancellationRequested();
-        string? ImageUrl(Order order) => order.IsVisibleTo(viewer) && order.Draft.MediaId is { } id ? urls.GetValueOrDefault(id) : null;
+        string? ImageUrl(Order order) => attachments.GetValueOrDefault(order.Id)?.ImageUrl;
         if (listing == OrderListing.Feed)
             await Response.WriteAsJsonAsync(new OrderPage<OrderFeedItem>(page.Select(o => OrderFeedItem.From(o, ImageUrl(o))).ToArray(), next), budget.Token);
         else await Response.WriteAsJsonAsync(new OrderPage<OrderSummary>(page.Select(o => OrderSummary.From(o, ImageUrl(o))).ToArray(), next), budget.Token);

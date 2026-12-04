@@ -9,6 +9,11 @@ internal interface IAccountMediaVersionCleanup
     Task<MediaCleanupOutcome> DeleteAndConfirmAbsentAsync(string key, CancellationToken token);
 }
 
+internal interface IAccountMediaVersionAbsence
+{
+    Task<bool> ConfirmAbsentAsync(string key, CancellationToken token);
+}
+
 internal interface IManagedUploadEvidence
 {
     Task<bool> ConfirmCommittedAsync(string exactKey, Guid attempt, CancellationToken token);

@@ -17,6 +17,7 @@ public enum MediaLookup { Found, Missing, AccessDenied, Unavailable }
 public enum MediaAttachment { Ready, NotFound, NotUsable, Unavailable }
 public enum MediaCopyOutcome { Unknown, Completed, Rejected }
 public sealed record MediaObject(string ContentType, long Size, string? ETag, string? VersionId, string? Attachment);
+public sealed record VisibleOrderMedia(string? ImageUrl);
 
 public interface IOrderMediaStorage
 {
@@ -90,22 +91,60 @@ public sealed class OrderMediaService(IOrderMediaReservations reservations, IOrd
             ? MediaAttachment.Ready : MediaAttachment.NotUsable;
     }
 
-    public async Task<IReadOnlyDictionary<Guid, string>> SignVisibleAsync(IEnumerable<Order> orders, Guid viewer, RequestBudget budget)
+    public async Task<IReadOnlyDictionary<Guid, VisibleOrderMedia>> ReadVisibleAsync(IEnumerable<Order> orders, Guid viewer, RequestBudget budget)
     {
-        var ids = orders.Where(o => o.IsVisibleTo(viewer)).Select(o => o.Draft.MediaId).OfType<Guid>().Distinct().ToArray();
-        var urls = new Dictionary<Guid, string>();
-        if (ids.Length == 0) return urls;
-        var signed = await storage.SignReadsAsync(ids.Select(FinalKey).ToArray(), budget.Token);
+        var candidates = orders.Where(o => o.IsVisibleTo(viewer) && o.Draft.MediaId.HasValue).ToArray();
+        var result = new Dictionary<Guid, VisibleOrderMedia>();
+        if (candidates.Length == 0) return result;
+
+        // Check provenance, not just the order ACL. A stale/shared reference must not let
+        // another order with a different owner authorize the same object key.
+        var owned = new List<Order>();
+        foreach (var order in candidates)
+            if (await HasReadReservationAsync(order.OwnerId, order.Draft.MediaId!.Value, budget)) owned.Add(order);
+        var eligible = await ActiveParticipantsAsync(owned);
+        if (eligible.Length == 0) return result;
+        var signed = await storage.SignReadsAsync(eligible.Select(o => FinalKey(o.Draft.MediaId!.Value)).Distinct().ToArray(), budget.Token);
         budget.ThrowIfCancellationRequested();
-        // A missing read signature only omits the optional image, not a confirmed order.
-        if (signed is null) return urls;
-        foreach (var id in ids)
+        // Recheck after signing before handing a capability to the caller. This does not
+        // retroactively revoke URLs already delivered before the account was locked.
+        foreach (var order in await ActiveParticipantsAsync(eligible))
         {
-            if (signed.TryGetValue(FinalKey(id), out var url) && Uri.TryCreate(url, UriKind.Absolute, out var uri) &&
-                uri.Scheme == Uri.UriSchemeHttps) urls.Add(id, url);
+            var key = FinalKey(order.Draft.MediaId!.Value);
+            result.Add(order.Id, new(signed is not null && signed.TryGetValue(key, out var url) &&
+                Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttps ? url : null));
         }
-        return urls;
+        return result;
+
+        async Task<Order[]> ActiveParticipantsAsync(IEnumerable<Order> candidatesToCheck)
+        {
+            var active = new Dictionary<Guid, bool>();
+            var allowed = new List<Order>();
+            foreach (var order in candidatesToCheck)
+                if (await IsActiveAsync(order.OwnerId) && (order.RescuerId is not { } peer || await IsActiveAsync(peer)))
+                    allowed.Add(order);
+            return allowed.ToArray();
+
+            async Task<bool> IsActiveAsync(Guid id)
+            {
+                if (!active.TryGetValue(id, out var confirmed))
+                    active[id] = confirmed = await MayReadParticipantAsync(id, budget);
+                return confirmed;
+            }
+        }
     }
+
+    internal async Task<bool> HasReadReservationAsync(Guid owner, Guid id, RequestBudget budget)
+    {
+        var (status, row) = await reservations.FindOwnedAsync(id, owner, budget);
+        return budget.Cause == BudgetCancellationCause.None && status == MediaLookup.Found && row is not null &&
+            row.OwnerId == owner && row.MediaId == id && MediaPresignService.Extension(row.ContentType) is { } ext &&
+            row.ObjectKey == StagingKey(owner, id, ext);
+    }
+
+    internal async Task<bool> MayReadParticipantAsync(Guid participant, RequestBudget budget) =>
+        budget.Cause == BudgetCancellationCause.None && await reservations.CheckActiveOwnerAsync(participant, budget) == MediaLookup.Found &&
+        budget.Cause == BudgetCancellationCause.None;
 
     private static bool ValidImage(MediaObject obj, string mime) => obj.ContentType == mime && obj.Size is >= 1 and <= MediaPresignService.MaxFileBytes;
     internal static string FinalKey(Guid id) => $"orders/{id:D}";

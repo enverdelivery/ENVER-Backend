@@ -38,10 +38,9 @@ internal sealed class MongoSharedAccountPurge(IMongoDatabase database, MongoDbOp
             .ToListAsync(token)).Select(x => ReadId(x["_id"])).ToHashSet();
         var removed = new HashSet<Guid>();
 
-        var orderFilter = F.Eq("ownerId", old) | F.Eq("rescuerId", old) |
-            F.Or(DeliveryActors.Select(x => F.Eq($"delivery.{x}.actorId", old)));
-        var ratingFilter = F.Eq("authorId", old) | F.Eq("recipientId", old);
-        var reportFilter = F.Eq("authorId", old) | F.Eq("rescuerId", old);
+        var orderFilter = OrderIdentity(old);
+        var ratingFilter = RatingIdentity(old);
+        var reportFilter = ReportIdentity(old);
         var linkedIds = (await RelationIdsAsync(ratings, ratingFilter)).Concat(await RelationIdsAsync(reports, reportFilter)).Distinct().ToArray();
         if (linkedIds.Length > 0) orderFilter |= F.In("_id", linkedIds);
         var candidates = await orders.Find(session, orderFilter).ToListAsync(token);
@@ -103,7 +102,7 @@ internal sealed class MongoSharedAccountPurge(IMongoDatabase database, MongoDbOp
         var referenced = new HashSet<Guid>();
         if (lookup.Length > 0)
             foreach (var collection in new[] { orders, reports })
-                foreach (var row in await collection.Find(session, F.In("mediaId", lookup))
+                foreach (var row in await collection.Find(session, MediaReferences(lookup))
                     .Project(new BsonDocument("mediaId", 1)).ToListAsync(token))
                     TrackMedia(row, referenced);
         return new(owned.Except(referenced).Order().ToArray(), referenced.Order().ToArray(), removed.Order().ToArray());
@@ -126,6 +125,21 @@ internal sealed class MongoSharedAccountPurge(IMongoDatabase database, MongoDbOp
             await collection.UpdateOneAsync(session, F.Eq("_id", row["_id"]), update, cancellationToken: token);
         }
     }
+
+    internal static FilterDefinition<BsonDocument> OrderIdentity(BsonBinaryData subject) =>
+        F.Eq("ownerId", subject) | F.Eq("rescuerId", subject) |
+        F.Or(DeliveryActors.Select(x => F.Eq($"delivery.{x}.actorId", subject)));
+
+    internal static FilterDefinition<BsonDocument> RatingIdentity(BsonBinaryData subject) =>
+        F.Eq("authorId", subject) | F.Eq("recipientId", subject);
+
+    internal static FilterDefinition<BsonDocument> ReportIdentity(BsonBinaryData subject) =>
+        F.Eq("authorId", subject) | F.Eq("rescuerId", subject);
+
+    // The existing unique media indexes are partial on BSON binary. Make the same
+    // condition explicit so Mongo can select those indexes for exact UUID lookups.
+    internal static FilterDefinition<BsonDocument> MediaReferences(IEnumerable<BsonBinaryData> ids) =>
+        F.Type("mediaId", BsonType.Binary) & F.In("mediaId", ids);
 
     private IMongoCollection<BsonDocument> Collection(string name) => database.GetCollection<BsonDocument>(name);
     private static Guid ReadId(BsonValue value) => value.AsBsonBinaryData.ToGuid(GuidRepresentation.Standard);

@@ -8,12 +8,18 @@ namespace Enver.API.Infrastructure.MongoDB;
 
 internal enum AccountDeletionStageOutcome { Unavailable, ActiveDeliveryConflict, Missing, Forbidden, ReadyForFinalVerification }
 
-// Confirmation must be a durable fence for S3 POSTs already accepted, legacy writers and
-// other actors that can still affect the candidates. Expiry alone is not proof. Tracked
-// backend copies are checked separately against the current reservation, not the checkpoint.
+internal sealed record AccountDeletionDrainTarget(string StagingKey, string FinalKey, bool IsOwnedLegacyReservation = false);
+internal enum AccountDeletionDrainDecision { Unavailable, Confirmed, AcceptedLegacyMigrationRisk }
+
+// Confirmed requires positive, durable evidence for both keys of every target: no new writes
+// and no publication by requests already dispatched/accepted. The provider must bind
+// this evidence to the site's actual bucket and writers. AcceptedLegacyMigrationRisk is
+// an explicit development cutover exception for historical operations only, not evidence
+// of S3 termination. Tracked attempts and version absence are checked separately.
 internal interface IAccountDeletionDrain
 {
-    Task<bool> ConfirmAsync(Guid subject, CancellationToken token);
+    Task<AccountDeletionDrainDecision> EvaluateAsync(Guid subject, IReadOnlyList<AccountDeletionDrainTarget> targets,
+        CancellationToken token);
 }
 
 // Deliberately not ICompleteAccountPurge: success here must never translate to HTTP 204.
@@ -48,8 +54,6 @@ internal sealed class MongoAccountDeletionCoordinator(IMongoDatabase database, M
             // document. The lock seals their writes, but does not revoke POST grants or fence S3.
             if (await accounts.ReadAccountAsync(subject, token) != DeletionAccountState.Locked)
                 return AccountDeletionStageOutcome.Unavailable;
-            if (drain is not null && !await drain.ConfirmAsync(subject, token)) return AccountDeletionStageOutcome.Unavailable;
-
             var id = new BsonDocument("_id", Uuid(subject));
             var checkpoint = await plans.Find(id).FirstOrDefaultAsync(token);
             if (checkpoint is null)
@@ -80,14 +84,9 @@ internal sealed class MongoAccountDeletionCoordinator(IMongoDatabase database, M
                 checkpoint ??= await plans.Find(id).FirstOrDefaultAsync(token);
             }
             if (checkpoint is null) return AccountDeletionStageOutcome.Unavailable;
+            var saved = ReadPlan(subject, checkpoint);
+            if (!await media.ConfirmExternalFenceAsync(saved, drain, token)) return AccountDeletionStageOutcome.Unavailable;
             if (checkpoint["completed"].AsBoolean) return AccountDeletionStageOutcome.ReadyForFinalVerification;
-            var saved = new MongoAccountMediaCleanup.Plan(subject, checkpoint["candidates"].AsBsonArray.Select(x =>
-                new MongoAccountMediaCleanup.Candidate(x["id"].AsBsonBinaryData.ToGuid(GuidRepresentation.Standard),
-                    x["reservation"] as BsonDocument)).ToArray());
-            // Legacy grants and reservations belonging to actors not serialized by this lock
-            // still require evidence external to the managed-write path.
-            var needsExternalFence = saved.Candidates.Any(c => !MongoAccountMediaCleanup.IsManagedBySubject(subject, c));
-            if (needsExternalFence && drain is null) return AccountDeletionStageOutcome.Unavailable;
             if (!await media.CanBeginPhysicalCleanupAsync(saved, token)) return AccountDeletionStageOutcome.Unavailable;
             foreach (var item in saved.Candidates)
             {
@@ -96,7 +95,7 @@ internal sealed class MongoAccountDeletionCoordinator(IMongoDatabase database, M
                     or MediaCleanupOutcome.StillReferenced)) return AccountDeletionStageOutcome.Unavailable;
             }
 
-            if (needsExternalFence && (drain is null || !await drain.ConfirmAsync(subject, token)))
+            if (!await media.ConfirmExternalFenceAsync(saved, drain, token))
                 return AccountDeletionStageOutcome.Unavailable;
 
             var marked = await plans.UpdateOneAsync(id, Builders<BsonDocument>.Update.Set("completed", true)
@@ -108,6 +107,11 @@ internal sealed class MongoAccountDeletionCoordinator(IMongoDatabase database, M
             or TimeoutException or OperationCanceledException or IOException or System.Net.Http.HttpRequestException)
         { return AccountDeletionStageOutcome.Unavailable; }
     }
+
+    internal static MongoAccountMediaCleanup.Plan ReadPlan(Guid subject, BsonDocument checkpoint) =>
+        new(subject, checkpoint["candidates"].AsBsonArray.Select(x =>
+            new MongoAccountMediaCleanup.Candidate(x["id"].AsBsonBinaryData.ToGuid(GuidRepresentation.Standard),
+                x["reservation"] as BsonDocument)).ToArray());
 
     private static BsonBinaryData Uuid(Guid id) => new(id, GuidRepresentation.Standard);
 }
