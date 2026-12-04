@@ -78,9 +78,35 @@ try
 }
 finally { Console.SetOut(old); }
 Assert(secretValues.All(s => !captured.ToString().Contains(s, StringComparison.Ordinal)));
-// The production CLI accepts two fixed switches, never payload argv. Fakes bypass CLI only in-process.
+// Only nonsecret pin metadata is permitted in argv; payloads arrive from the pinned reader.
 if (count != 47) throw new Exception("Existing assertion count changed.");
 Console.WriteLine($"Existing assertions: {count}/{count} PASS; canary leak checks PASS; AWS/network/API/Redis/Dynamo calls=0.");
+Assert(runtime[PaymentKeyMaterialization.Section] is null);
+var paymentPin = PaymentKeyMaterialization.Pin(
+    "arn:aws:secretsmanager:us-east-1:926925605666:secret:enver/dev/api/payment-details-Aa12Bb",
+    Guid.NewGuid().ToString("D"));
+var testKey = Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
+var withPayment = new Dictionary<string, string>(good) { [paymentPin.Name] =
+    JsonSerializer.Serialize(new { Enabled = true, CurrentVersion = 1, Keys = new Dictionary<string, string> { ["1"] = testKey } }) };
+using (var paymentClient = new FakeSecretsClient(withPayment, paymentPin))
+{
+    var mapped = await Enver.RuntimeConfig.Materializer.Program.MapAndValidate(new PinnedSecretReader(paymentClient), default, paymentPin: paymentPin);
+    Assert(paymentClient.Calls.SequenceEqual(Pins.All.Append(paymentPin)));
+    Assert(mapped.Count == runtime.Count + 1);
+    Assert(mapped[PaymentKeyMaterialization.Section]?["Keys"]?["1"]?.GetValue<string>() == testKey);
+}
+foreach (var badPayment in new[] { "{\"Enabled\":false}", "{\"Enabled\":true,\"Enabled\":false}",
+    "{\"Enabled\":true,\"CurrentVersion\":2,\"Keys\":{\"1\":\"" + testKey + "\"}}" })
+{
+    withPayment[paymentPin.Name] = badPayment;
+    try
+    {
+        _ = await Enver.RuntimeConfig.Materializer.Program.MapAndValidate(new FakeReader(withPayment), default, paymentPin: paymentPin);
+        throw new Exception("Invalid payment ring accepted.");
+    }
+    catch (DeliveryFailure e) { Assert(!e.ToString().Contains(testKey, StringComparison.Ordinal) && e.InnerException is null); }
+}
+Console.WriteLine("Spec 012 payment secret pin, projection, invalid ring and sanitized errors: PASS.");
 var oldMedia = JsonNode.Parse("""
     {"BucketName":"enver-dev-media-926925605666","Region":"us-east-1","UploadSigningInstanceRole":"enver-dev-api-runtime",
      "MaxReservationsPerWindow":10,"ReservationWindowMinutes":10}
@@ -116,13 +142,13 @@ sealed class FakeReader(Dictionary<string, string> payloads, bool fail = false) 
     public Task<string> Read(SecretPin pin, CancellationToken cancellationToken) => fail
         ? throw new Exception("LOCAL-CANARY-never-a-secret") : Task.FromResult(payloads[pin.Name]);
 }
-sealed class FakeSecretsClient(Dictionary<string, string> payloads) : AmazonSecretsManagerClient(new AnonymousAWSCredentials(), RegionEndpoint.USEast1)
+sealed class FakeSecretsClient(Dictionary<string, string> payloads, SecretPin? optional = null) : AmazonSecretsManagerClient(new AnonymousAWSCredentials(), RegionEndpoint.USEast1)
 {
     internal readonly List<SecretPin> Calls = [];
     internal bool BadVersion, Throw;
     public override Task<GetSecretValueResponse> GetSecretValueAsync(GetSecretValueRequest request, CancellationToken cancellationToken = default)
     {
-        var pin = Pins.All.Single(p => p.Arn == request.SecretId);
+        var pin = optional?.Arn == request.SecretId ? optional! : Pins.All.Single(p => p.Arn == request.SecretId);
         if (request.VersionId != pin.Version || request.VersionStage is not null) throw new Exception("Pin test failed.");
         Calls.Add(pin);
         if (Throw) throw new Exception("LOCAL-CANARY-never-a-secret");

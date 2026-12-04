@@ -383,6 +383,7 @@ internal sealed class Mongo024IntegrationScope : IAsyncDisposable
     public static async Task SafelyAsync(Func<Task> action)
     {
         try { await action(); }
+        catch (OrdersIntegrationTests.CreateOrderStatusMismatch) { throw; }
         catch (Exception exception)
         {
             // Conservar categoría de fallo sin publicar MongoException, keyValue, documentos o secretos.

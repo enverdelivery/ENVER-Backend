@@ -5,7 +5,7 @@ namespace Enver.RuntimeConfig.Materializer;
 
 internal enum DeliveryPhase
 {
-    Arguments, TmpfsCheck, AwsCredentials, RedisSecretRead, MongodbSecretRead, HmacSecretRead, JwtSecretRead,
+    Arguments, TmpfsCheck, AwsCredentials, RedisSecretRead, MongodbSecretRead, HmacSecretRead, JwtSecretRead, PaymentKeySecretRead,
     RedisParse, RedisMap, MongodbParse, MongodbMap, HmacParse, HmacMap, JwtParse, JwtMap,
     NonsecretConfig, JsonBuild, ConfigParseValidation, ConfigBindingValidation, TempFileCreate,
     FileWrite, FileFlush, FilePermissions, FinalFileCheck, DirectoryFlush, AtomicRename, TempCleanup,
@@ -48,6 +48,7 @@ internal sealed class DeliveryTrace(Action<DeliveryPhase>? before = null)
         DeliveryPhase.MongodbSecretRead => "mongodb-secret-read",
         DeliveryPhase.HmacSecretRead => "hmac-secret-read",
         DeliveryPhase.JwtSecretRead => "jwt-secret-read",
+        DeliveryPhase.PaymentKeySecretRead => "payment-key-secret-read",
         DeliveryPhase.RedisParse => "redis-parse",
         DeliveryPhase.RedisMap => "redis-map",
         DeliveryPhase.MongodbParse => "mongodb-parse",

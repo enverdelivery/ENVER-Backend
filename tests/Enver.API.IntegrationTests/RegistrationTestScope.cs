@@ -164,7 +164,15 @@ internal sealed class RegistrationTestScope : IAsyncDisposable
                 var keys = new List<RedisKey>();
                 await foreach (var key in connection.GetServer(connection.GetEndPoints()[0]).KeysAsync(pattern: config.Keys.Prefix + "*")) keys.Add(key);
                 if (keys.Count > 0) await connection.GetDatabase().KeyDeleteAsync(keys.ToArray());
-                await Database.Client.DropDatabaseAsync(databaseName);
+                // Fixture DDL is not request work. Keep a single bounded drop against
+                // this scope's database without inheriting the SUT's socket deadline.
+                var settings = Database.Client.Settings.Clone();
+                settings.ConnectTimeout = TimeSpan.FromSeconds(5);
+                settings.ServerSelectionTimeout = TimeSpan.FromSeconds(5);
+                settings.SocketTimeout = TimeSpan.FromSeconds(10);
+                using var cleanup = new MongoClient(settings);
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                await cleanup.DropDatabaseAsync(databaseName, timeout.Token).WaitAsync(timeout.Token);
             }
         }
         finally
