@@ -1,0 +1,41 @@
+name: ENVER Bridge Publication
+on:
+  workflow_dispatch:
+    inputs:
+      ci_run_id:
+        type: string
+        required: true
+      ci_attempt:
+        type: string
+        required: true
+permissions: {}
+concurrency:
+  group: enver-spec014-bridge-publication
+  cancel-in-progress: false
+jobs:
+  authorize_context:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Reject non-main control ref or invalid run identity
+        shell: bash
+        env:
+          CI_RUN: ${{ inputs.ci_run_id }}
+          CI_ATTEMPT: ${{ inputs.ci_attempt }}
+        run: |
+          test "$GITHUB_REPOSITORY" = enverdelivery/ENVER-Backend
+          test "$GITHUB_REF" = refs/heads/main
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          [[ "$CI_RUN" =~ ^[1-9][0-9]{0,19}$ && "$CI_ATTEMPT" =~ ^[1-9][0-9]{0,19}$ ]]
+  harden_and_publish:
+    needs: authorize_context
+    permissions:
+      contents: read
+      actions: read
+      security-events: write
+      id-token: write
+    uses: ./.github/workflows/hardening.yml
+    with:
+      bridge_context: true
+      ci_run_id: ${{ inputs.ci_run_id }}
+      ci_attempt: ${{ inputs.ci_attempt }}

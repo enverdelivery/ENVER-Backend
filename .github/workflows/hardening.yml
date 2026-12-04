@@ -2,6 +2,12 @@ name: ENVER Hardening
 on:
   workflow_call:
     inputs:
+      bridge_context:
+        type: boolean
+        default: false
+      ci_attempt:
+        type: string
+        default: ''
       ci_run_id:
         type: string
         required: true
@@ -37,6 +43,11 @@ defaults:
     shell: bash
 env:
   GH_TOKEN: ${{ github.token }}
+  ENVER_BRIDGE_CONTEXT: ${{ inputs.bridge_context && 'bridge-publication' || '' }}
+  ENVER_BRIDGE_SOURCE_REF: refs/heads/chore/spec-014-rollback-bridge
+  ENVER_BRIDGE_SOURCE_SHA: d59ca84922c5f6249233a01b9bda1a047fc22761
+  ENVER_BRIDGE_CI_ATTEMPT: ${{ inputs.ci_attempt }}
+  ENVER_CI_RUN: ${{ inputs.ci_run_id }}
   ENVER_MUTATION: ${{ inputs.run_mutation || false }}
   ENVER_DYNAMIC: ${{ inputs.run_dynamic || false }}
   AWS_EC2_METADATA_DISABLED: 'true'
@@ -294,13 +305,15 @@ jobs:
     needs: [verify_candidate, hardening_report, hardening_gate]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    environment: development
+    if: ${{ (!inputs.bridge_context && github.ref == 'refs/heads/develop') || (inputs.bridge_context && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && github.workflow_ref == 'enverdelivery/ENVER-Backend/.github/workflows/bridge-publication.yml@refs/heads/main') }}
+    environment: ${{ inputs.bridge_context && 'bridge-publication' || 'development' }}
     permissions:
       contents: read
       actions: read
       id-token: write
     env:
       ENVER_SOURCE_SHA: ${{ needs.verify_candidate.outputs.sha }}
+      ENVER_PUBLISH_ENVIRONMENT: ${{ inputs.bridge_context && 'bridge-publication' || 'development' }}
       ENVER_PUBLISH_ENABLED: ${{ vars.ENVER_PUBLISH_ENABLED }}
       ENVER_PUBLISHER_ROLE: arn:aws:iam::926925605666:role/enver-github-ecr-publisher
       ENVER_HARDENING_REPORT_HASH: ${{ needs.hardening_report.outputs.report_hash }}
@@ -326,6 +339,8 @@ jobs:
         with:
           name: hardening-report-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/enver-evidence/report
+      - if: inputs.bridge_context
+        run: node scripts/ci/hardening.mjs verify_candidate
       - uses: aws-actions/configure-aws-credentials@b47578312673ae6fa5b5096b330d9fbac3d116df # v4.2.1
         with:
           role-to-assume: ${{ env.ENVER_PUBLISHER_ROLE }}
