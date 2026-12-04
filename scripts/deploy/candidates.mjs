@@ -3,7 +3,7 @@ import path from 'node:path';
 import {Closed, requireThat, command, policy, policyHash, privateDir, sha256, digest, GitHub, validateRun, states} from '../ci/lib.mjs';
 
 export function validateApproval(a, now = Date.now()) {
-  requireThat(a.schema === 1 && a.repository === policy.repository && a.branch === policy.branch && /^[a-f0-9]{40}$/.test(a.sha) && /^[a-f0-9]{40}$/.test(a.workflowSha), 'APPROVAL_SOURCE');
+  requireThat(a.classification !== 'bridge' && a.schema === 1 && a.repository === policy.repository && a.branch === policy.branch && /^[a-f0-9]{40}$/.test(a.sha) && /^[a-f0-9]{40}$/.test(a.workflowSha), 'APPROVAL_SOURCE');
   digest(a.manifestDigest);
   requireThat(a.policyHash === policyHash && a.policy === policy.version && /^[a-f0-9]{64}$/.test(a.artifactHash), 'APPROVAL_POLICY');
   requireThat(a.ecr === `${policy.aws.registry}/${policy.aws.repository}`, 'APPROVAL_REGISTRY');
@@ -16,7 +16,7 @@ export function validateApproval(a, now = Date.now()) {
   requireThat(Number.isFinite(Date.parse(a.createdAt)) && Date.parse(a.createdAt) <= now && Date.parse(a.expiresAt) > now && Date.parse(a.expiresAt) - Date.parse(a.createdAt) <= policy.candidateMaxAgeHours * 3600000, 'APPROVAL_EXPIRED');
   return a;
 }
-async function jsonFromArtifact(api, artifact, filename) {
+export async function jsonFromArtifact(api, artifact, filename) {
   const bytes = await api.download(artifact, 8 * 1024 * 1024);
   fs.mkdirSync(privateDir, {recursive: true, mode: 0o700});
   const file = path.join(privateDir, 'artifact-' + artifact.id + '.zip');
