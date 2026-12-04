@@ -12,7 +12,14 @@ using Microsoft.Extensions.Configuration;
 
 var count = 0;
 void Assert(bool condition, [CallerLineNumber] int line = 0)
-{ if (!condition) throw new Exception($"Test assertion failed at Program.cs:{line} (no payload)."); count++; }
+{
+    if (!condition)
+    {
+        Console.WriteLine($"FAIL Materializer Program line {line}");
+        throw new Exception($"Test assertion failed at Program.cs:{line} (no payload).");
+    }
+    count++;
+}
 string[] sections = ["Redis", "MongoDb", "RateLimiting", "AuthenticationSecurityAuthority",
     "AuthenticationComposition", "Media", "RescuerEnrollment", "Jwt", "AiModeration"];
 static bool HasSections(JsonObject value, IEnumerable<string> expected) =>
@@ -155,7 +162,7 @@ foreach (var source in new[] { runtime, withModeration })
     Assert(sections.All(name => JsonNode.DeepEquals(overlaid[name], source[name])));
 }
 Console.WriteLine("PASS CloudFront overlay coexistence (synthetic binding only)");
-await ObservabilityTests.Run(good, secretValues);
+await ObservabilityTests.Run(good, secretValues, sections);
 await ConfigParseRegressionTests.Run(good, secretValues);
 await IdentityContractTests.Run();
 

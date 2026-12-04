@@ -13,7 +13,7 @@ internal static class ObservabilityTests
     private static int assertions, cases;
     private static void Check(bool ok) { assertions++; if (!ok) throw new Exception("Observability assertion failed (no payload)."); }
 
-    internal static async Task Run(Dictionary<string, string> good, string[] canaries)
+    internal static async Task Run(Dictionary<string, string> good, string[] canaries, IReadOnlyList<string> sections)
     {
         // Every fixed operation (except usage and cleanup) is failed, both with and without
         // a historic runtime. The real orchestration, mapping and options are shared.
@@ -110,7 +110,9 @@ internal static class ObservabilityTests
             Check(sequence.IndexOf(DeliveryPhase.FinalFileCheck) < sequence.IndexOf(DeliveryPhase.AtomicRename));
             Check(canaries.All(s => !output.ToString().Contains(s, StringComparison.Ordinal)));
             using var parsed = JsonDocument.Parse(success.Final!);
-            Check(parsed.RootElement.EnumerateObject().Count() == 8);
+            Check(parsed.RootElement.EnumerateObject().Select(p => p.Name).Order(StringComparer.Ordinal)
+                .SequenceEqual(sections.Order(StringComparer.Ordinal)));
+            Check(parsed.RootElement.GetProperty("AiModeration").GetProperty("Enabled").ValueKind == JsonValueKind.False);
             Check(parsed.RootElement.GetProperty("Media").GetProperty("ExpectedBucketOwner").ValueKind == JsonValueKind.String);
             Check(parsed.RootElement.GetProperty("RescuerEnrollment").GetProperty("Enabled").ValueKind == JsonValueKind.False);
         }
