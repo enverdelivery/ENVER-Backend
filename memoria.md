@@ -1,5 +1,7 @@
 # Memoria de ENVER Backend
 
+**Spec 014 — tooling de publicación de bridge en una rama de control basada en `main`.** La fuente autorizada es el commit `d59ca84922c5f6249233a01b9bda1a047fc22761`, sin integrar su contrato en `develop`. CI y Hardening separan SHA fuente y SHA de control. La propuesta de confianza OIDC exacta y el entorno protegido se describen en [publicación de bridge](scripts/BRIDGE-PUBLICATION.md); no se aplicaron. La admisión por el controlador de despliegue sigue en un gate separado.
+
 ## 1. Estado actual
 
 - **Fase actual:** corrección de auditoría documental, exclusivamente hallazgos A-01 y A-02.
