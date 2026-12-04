@@ -5,6 +5,9 @@ namespace Enver.API.Features.Users.Application;
 internal enum AccountDeletionOutcome { Unavailable, Completed, Missing, Forbidden, ActiveDelivery }
 internal enum DeletionAccountState { Unknown, Missing, Disabled, Active, Locked }
 
+// Host admission marker only; existing deletion state and the purger are unchanged.
+internal sealed class AccountDeletionBridge;
+
 internal interface IAccountDeletionPreflight
 {
     Task<DeletionAccountState> ReadAccountAsync(Guid subject, CancellationToken token);

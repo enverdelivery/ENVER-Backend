@@ -30,6 +30,9 @@ public sealed class AccountDeletionController : ControllerBase
             { await ApiProblemDetails.TryWriteAsync(HttpContext, 400); return; }
 
             var services = HttpContext.RequestServices;
+            if (services.GetService<AccountDeletionBridge>() is not null)
+            { await ApiProblemDetails.TryWriteAsync(HttpContext, 503); return; }
+
             var clock = services.GetRequiredService<TimeProvider>();
             if (!HttpContext.Items.ContainsKey(RevocationAuthorizationHandler.LockedDeletionRetryKey) &&
                 (!long.TryParse(identity.Principal.FindFirst("iat")?.Value, NumberStyles.None, CultureInfo.InvariantCulture, out var issued) ||

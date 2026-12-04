@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Headers;
+using System.Text.Json;
 using Enver.API.Features.Media;
 using Enver.API.Features.Orders.Core;
 using Enver.API.Features.Users.Application;
@@ -20,10 +21,167 @@ public sealed class AccountDeletionHttpContractTests(AuthenticationDependenciesF
     private const string Me = "/api/v1/users/me";
 
     [Fact]
-    public async Task Deletes_only_the_validated_subject_and_returns_an_empty_204_after_purge()
+    public async Task Bridge_active_delete_leaves_documents_and_schema_unchanged()
     {
         var storage = new LocalStorage();
         await using var scope = await OpenAsync(storage);
+        using var setup = new RequestBudget(10000, default);
+        var (subject, jwt) = await OrdersIntegrationTests.SeedAsync(scope, "bridge-active@uttt.edu.mx", setup);
+        var ct = setup.Token;
+        var users = Rows(scope, "users");
+        var media = await ReserveAsync(scope, subject, setup);
+        var initial = await users.Find(Id(subject)).SingleAsync(ct);
+        var reservation = await Reservations(scope).Find(Id(media)).SingleAsync(ct);
+        var profile = new BsonDocument { { "_id", Uuid(subject) }, { "synthetic", true } };
+        var profiles = Rows(scope, MongoUserProfileStore.CollectionName);
+        await profiles.InsertOneAsync(profile, cancellationToken: ct);
+        var namespaces = await NamespacesAsync();
+        var indexes = await IndexesAsync();
+
+        Assert.NotNull(scope.Services.GetService<AccountDeletionBridge>());
+        using var response = await DeleteAsync(scope, jwt);
+        await scope.AssertProblemAsync(response, 503, "temporarily_unavailable");
+        Assert.Equal("no-store", response.Headers.CacheControl?.ToString());
+        await AssertStateAsync(scope, subject, DeletionAccountState.Active, ct);
+        Assert.Equal(initial, await users.Find(Id(subject)).SingleAsync(ct));
+        Assert.Equal(profile, await profiles.Find(Id(subject)).SingleAsync(ct));
+        Assert.Equal(reservation, await Reservations(scope).Find(Id(media)).SingleAsync(ct));
+        Assert.False(await Plans(scope).Find(Id(subject)).AnyAsync(ct));
+        Assert.Equal(namespaces, await NamespacesAsync());
+        Assert.Equal(indexes, await IndexesAsync());
+        Assert.Empty(storage.Versions.Calls);
+        Assert.Empty(storage.Versions.VerifiedKeys);
+
+        async Task<string[]> NamespacesAsync() => (await (await scope.Database.ListCollectionNamesAsync(cancellationToken: ct))
+            .ToListAsync(ct)).Order(StringComparer.Ordinal).ToArray();
+        async Task<string[]> IndexesAsync() => (await (await users.Indexes.ListAsync(ct)).ToListAsync(ct))
+            .Concat(await (await Reservations(scope).Indexes.ListAsync(ct)).ToListAsync(ct))
+            .Select(x => x.ToJson()).Order(StringComparer.Ordinal).ToArray();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Bridge_preserves_locked_account_and_final_shaped_checkpoint(bool completed)
+    {
+        var storage = new LocalStorage();
+        await using var scope = await OpenAsync(storage);
+        using var setup = new RequestBudget(10000, default);
+        var (subject, jwt) = await OrdersIntegrationTests.SeedAsync(scope, "bridge-locked@uttt.edu.mx", setup);
+        var ct = setup.Token;
+        var users = Rows(scope, "users");
+        await users.UpdateOneAsync(Id(subject), new BsonDocument("$set", new BsonDocument("status", "DeletionLocked")), cancellationToken: ct);
+        var locked = await users.Find(Id(subject)).SingleAsync(ct);
+        var plan = new BsonDocument { { "_id", Uuid(subject) }, { "createdAt", DateTime.UtcNow },
+            { "candidates", new BsonArray() }, { "completed", completed } };
+        if (completed) plan.Add("completedAt", DateTime.UtcNow);
+        await Plans(scope).InsertOneAsync(plan, cancellationToken: ct);
+        var stored = await Plans(scope).Find(Id(subject)).SingleAsync(ct);
+
+        using var response = await DeleteAsync(scope, jwt);
+        await scope.AssertProblemAsync(response, 503, "temporarily_unavailable");
+        using var profile = await OrdersIntegrationTests.SendAsync(scope, jwt, HttpMethod.Get, Me);
+        Assert.Equal(HttpStatusCode.Unauthorized, profile.StatusCode);
+        await AssertStateAsync(scope, subject, DeletionAccountState.Locked, ct);
+        Assert.Equal(locked, await users.Find(Id(subject)).SingleAsync(ct));
+        Assert.Equal(stored, await Plans(scope).Find(Id(subject)).SingleAsync(ct));
+        Assert.Empty(storage.Versions.Calls);
+        Assert.Empty(storage.Versions.VerifiedKeys);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Bridge_managed_put_tracks_open_attempt_and_never_issues_legacy_post(bool confirmed)
+    {
+        var storage = new LocalStorage();
+        await using var scope = await OpenAsync(storage);
+        using var setup = new RequestBudget(10000, default);
+        var (subject, jwt) = await OrdersIntegrationTests.SeedAsync(scope, "bridge-media@uttt.edu.mx", setup);
+        var ct = setup.Token;
+        Assert.Null(scope.Services.GetService<IMediaUploadSigner>());
+        using var presign = await OrdersIntegrationTests.SendAsync(scope, jwt, HttpMethod.Post, "/api/v1/media/presign",
+            payload: """{"fileName":"fixture.jpg","contentType":"image/jpeg"}""");
+        Assert.Equal(HttpStatusCode.Created, presign.StatusCode);
+        using var json = JsonDocument.Parse(await presign.Content.ReadAsStringAsync(ct));
+        var body = json.RootElement;
+        var media = body.GetProperty("mediaId").GetGuid();
+        Assert.Equal(300, body.GetProperty("expiresIn").GetInt32());
+        Assert.Equal("PUT", body.GetProperty("uploadMethod").GetString());
+        Assert.Equal(JsonValueKind.Null, body.GetProperty("imageUrl").ValueKind);
+        Assert.False(body.TryGetProperty("uploadFields", out _));
+        var uploadUrl = body.GetProperty("uploadUrl").GetString();
+        Assert.Equal($"/api/v1/media/{media:D}/upload", uploadUrl);
+
+        using var request = new HttpRequestMessage(HttpMethod.Put, uploadUrl) { Content = new ByteArrayContent([0xFF, 0xD8, 0xFF, 0xD9]) };
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", jwt);
+        request.Content.Headers.ContentType = new MediaTypeHeaderValue("image/jpeg");
+        request.Content.Headers.ContentLength = 4;
+        var upload = scope.Client.SendAsync(request, ct);
+        try
+        {
+            var attempt = await storage.Dispatched.Task.WaitAsync(ct);
+            Assert.False(upload.IsCompleted);
+            using var deletion = await DeleteAsync(scope, jwt);
+            await scope.AssertProblemAsync(deletion, 503, "temporarily_unavailable");
+            await AssertAttemptAsync(attempt, MongoMediaReservationStore.CopyStarted);
+            await AssertStateAsync(scope, subject, DeletionAccountState.Active, ct);
+            Assert.False(await Plans(scope).Find(Id(subject)).AnyAsync(ct));
+            storage.Terminal.SetResult(confirmed ? MediaCopyOutcome.Completed : MediaCopyOutcome.Unknown);
+            using var result = await upload;
+            if (confirmed)
+            {
+                Assert.Equal(HttpStatusCode.OK, result.StatusCode);
+                using var uploaded = JsonDocument.Parse(await result.Content.ReadAsStringAsync(ct));
+                Assert.Equal(media, uploaded.RootElement.GetProperty("mediaId").GetGuid());
+            }
+            else await scope.AssertProblemAsync(result, 503, "temporarily_unavailable");
+            await AssertAttemptAsync(attempt, confirmed ? MongoMediaReservationStore.CopyCompleted : MongoMediaReservationStore.CopyStarted);
+        }
+        finally
+        {
+            storage.Terminal.TrySetResult(MediaCopyOutcome.Unknown);
+            (await upload).Dispose();
+        }
+
+        async Task AssertAttemptAsync(Guid id, string state)
+        {
+            var row = await Reservations(scope).Find(Id(media)).SingleAsync(ct);
+            Assert.Equal(Uuid(id), row[MongoMediaReservationStore.UploadAttempt]["id"]);
+            Assert.Equal(state, row[MongoMediaReservationStore.UploadAttempt]["state"].AsString);
+        }
+    }
+
+    [Fact]
+    public async Task Bridge_suppresses_shared_attachment_after_owner_lock()
+    {
+        var storage = new LocalStorage();
+        await using var scope = await OpenAsync(storage);
+        using var setup = new RequestBudget(10000, default);
+        var (subject, _) = await OrdersIntegrationTests.SeedAsync(scope, "bridge-owner@uttt.edu.mx", setup);
+        var (peer, jwt) = await OrdersIntegrationTests.SeedAsync(scope, "bridge-peer@uttt.edu.mx", setup);
+        var media = await ReserveAsync(scope, subject, setup);
+        var keys = SeedVersions(storage, subject, media);
+        var order = await OrderAsync(scope, subject, peer, OrderStatus.Completed, media, setup);
+        Assert.Equal($"https://media.example.test/{keys[1]}", await ImageAsync());
+        await Rows(scope, "users").UpdateOneAsync(Id(subject), new BsonDocument("$set", new BsonDocument("status", "DeletionLocked")), cancellationToken: setup.Token);
+        Assert.Null(await ImageAsync());
+        Assert.Equal(3, storage.Versions.Versions[keys[1]].Count);
+
+        async Task<string?> ImageAsync()
+        {
+            using var response = await OrdersIntegrationTests.SendAsync(scope, jwt, HttpMethod.Get, $"/api/v1/orders/{order:D}");
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync(setup.Token));
+            return json.RootElement.TryGetProperty("imageUrl", out var value) ? value.GetString() : null;
+        }
+    }
+
+    [Fact]
+    public async Task Deletes_only_the_validated_subject_and_returns_an_empty_204_after_purge()
+    {
+        var storage = new LocalStorage();
+        await using var scope = await OpenFinalAsync(storage);
         using var setup = new RequestBudget(15000, default);
         var (subject, jwt) = await OrdersIntegrationTests.SeedAsync(scope, "delete-owner@uttt.edu.mx", setup);
         var (peer, peerJwt) = await OrdersIntegrationTests.SeedAsync(scope, "delete-peer@uttt.edu.mx", setup);
@@ -114,7 +272,7 @@ public sealed class AccountDeletionHttpContractTests(AuthenticationDependenciesF
     public async Task Rejects_active_delivery_for_either_role_without_purging(bool owner)
     {
         var storage = new LocalStorage();
-        await using var scope = await OpenAsync(storage);
+        await using var scope = await OpenFinalAsync(storage);
         using var setup = new RequestBudget(10000, default);
         var (subject, jwt) = await OrdersIntegrationTests.SeedAsync(scope, "active-subject@uttt.edu.mx", setup);
         var (peer, _) = await OrdersIntegrationTests.SeedAsync(scope, "active-peer@uttt.edu.mx", setup);
@@ -139,7 +297,7 @@ public sealed class AccountDeletionHttpContractTests(AuthenticationDependenciesF
     public async Task Rejects_managed_put_while_in_flight_or_when_its_outcome_is_unknown(bool inFlight)
     {
         var storage = new LocalStorage();
-        await using var scope = await OpenAsync(storage);
+        await using var scope = await OpenFinalAsync(storage);
         using var setup = new RequestBudget(10000, default);
         var (subject, jwt) = await OrdersIntegrationTests.SeedAsync(scope, "open-upload@uttt.edu.mx", setup);
         var ct = setup.Token;
@@ -185,7 +343,7 @@ public sealed class AccountDeletionHttpContractTests(AuthenticationDependenciesF
     public async Task Not_confirmable_then_completed_checkpoint_revalidates_exact_keys_and_retries_safely()
     {
         var storage = new LocalStorage();
-        await using var scope = await OpenAsync(storage);
+        await using var scope = await OpenFinalAsync(storage);
         using var setup = new RequestBudget(15000, default);
         var (subject, jwt) = await OrdersIntegrationTests.SeedAsync(scope, "retry-owner@uttt.edu.mx", setup);
         var (peer, _) = await OrdersIntegrationTests.SeedAsync(scope, "retry-peer@uttt.edu.mx", setup);
@@ -243,14 +401,20 @@ public sealed class AccountDeletionHttpContractTests(AuthenticationDependenciesF
         Task<BsonDocument> HistoryRow() => Rows(scope, MongoOrderStore.CollectionName).Find(Id(order)).SingleAsync(ct);
     }
 
-    private async Task<RegistrationTestScope> OpenAsync(LocalStorage storage)
+    private Task<RegistrationTestScope> OpenFinalAsync(LocalStorage storage) => OpenAsync(storage, finalMode: true);
+
+    private async Task<RegistrationTestScope> OpenAsync(LocalStorage storage, bool finalMode = false)
     {
         var scope = await RegistrationTestScope.CreateAsync(fixture, initializeQuota: false, probeRegistrationStore: false,
             configureServices: services =>
             {
+                // Final-mode contract coverage only. The shipped composition never removes the bridge marker.
+                if (finalMode) services.RemoveAll<AccountDeletionBridge>();
+                services.PostConfigure<MediaOptions>(o => { o.MaxReservationsPerWindow = 10; o.ReservationWindowMinutes = 10; });
                 services.Replace(ServiceDescriptor.Singleton<IManagedMediaStorage>(storage));
                 services.Replace(ServiceDescriptor.Singleton<IAccountMediaVersionCleanup>(storage.Versions));
                 services.Replace(ServiceDescriptor.Singleton<IAccountMediaVersionAbsence>(storage));
+                services.Replace(ServiceDescriptor.Singleton<IOrderMediaStorage>(storage.Versions));
             });
         using var setup = new RequestBudget(10000, default);
         try

@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Headers;
 using Enver.API.Features.Media;
+using Enver.API.Features.Users.Application;
 using Enver.API.Http;
 using Enver.API.Infrastructure.MongoDB;
 using Enver.API.Infrastructure.Redis;
@@ -21,9 +22,9 @@ public sealed class AccountDeletionReplicaTests(AuthenticationDependenciesFixtur
         const string profile = "/api/v1/users/me";
         var storage = new AccountMediaCleanupIntegrationTests.VersionedStorage();
         await using var scope = await RegistrationTestScope.CreateAsync(fixture, initializeQuota: false, probeRegistrationStore: false,
-            configureServices: ConfigureStorage);
+            configureServices: ConfigureFinalHost);
         using var setup = new RequestBudget(10000, default);
-        var peer = scope.AddHost(configureServices: ConfigureStorage);
+        var peer = scope.AddHost(configureServices: ConfigureFinalHost);
         foreach (var i in new[] { 0, 1 })
         {
             var services = scope.GetHostServices(i);
@@ -60,8 +61,10 @@ public sealed class AccountDeletionReplicaTests(AuthenticationDependenciesFixtur
             Assert.Equal(HttpStatusCode.OK, control.StatusCode);
         }
 
-        void ConfigureStorage(IServiceCollection services)
+        void ConfigureFinalHost(IServiceCollection services)
         {
+            // Exercise the final purge and cross-host JWT invalidation, not bridge mode.
+            services.RemoveAll<AccountDeletionBridge>();
             services.Replace(ServiceDescriptor.Singleton<IAccountMediaVersionCleanup>(storage));
             services.Replace(ServiceDescriptor.Singleton<IAccountMediaVersionAbsence>(storage));
         }

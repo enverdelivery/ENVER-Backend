@@ -11,6 +11,8 @@ internal static class AccountDeletionServiceCollectionExtensions
 {
     internal static void AddAccountDeletion(this IServiceCollection services)
     {
+        // This image is a rollback baseline: no runtime configuration can open DELETE.
+        services.AddSingleton(new AccountDeletionBridge());
         services.AddSingleton<IAccountDeletionPreflight>(sp => new MongoAccountDeletionStore(
             sp.GetRequiredService<IMongoDatabase>(), sp.GetRequiredService<IOptions<MongoDbOptions>>().Value));
         services.AddSingleton<ICompleteAccountPurge>(sp => new MongoCompleteAccountPurge(
