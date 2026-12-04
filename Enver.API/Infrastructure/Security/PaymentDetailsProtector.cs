@@ -7,18 +7,11 @@ using Enver.API.Features.Users.Validation;
 
 namespace Enver.API.Infrastructure.Security;
 
-// Only the test host supplies keys in this increment. Providers must return a stable, read-only
-// key for a version and report unavailable without logging or exposing key material.
+// Providers supply a stable, read-only key per version and report unavailable without exposing it.
 public interface IPaymentDetailsKeys
 {
     int? CurrentVersion { get; }
     bool TryGetKey(int version, out ReadOnlyMemory<byte> key);
-}
-
-internal sealed class DisabledPaymentDetailsKeys : IPaymentDetailsKeys
-{
-    public int? CurrentVersion => null;
-    public bool TryGetKey(int version, out ReadOnlyMemory<byte> key) { key = default; return false; }
 }
 
 public sealed class PaymentDetailsProtector(IPaymentDetailsKeys keys) : IPaymentDetailsProtector

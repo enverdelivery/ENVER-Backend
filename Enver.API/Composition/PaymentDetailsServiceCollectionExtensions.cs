@@ -9,10 +9,10 @@ namespace Enver.API.Composition;
 
 internal static class PaymentDetailsServiceCollectionExtensions
 {
-    internal static void AddPaymentDetails(this IServiceCollection services)
+    internal static void AddPaymentDetails(this IServiceCollection services, IConfiguration configuration)
     {
-        // No operational provider/configuration in this increment, including Development.
-        services.AddSingleton<IPaymentDetailsKeys, DisabledPaymentDetailsKeys>();
+        services.AddSingleton<IPaymentDetailsKeys>(_ =>
+            new RuntimePaymentDetailsKeys(RuntimeConfiguration.GetPaymentKeys(configuration)));
         services.AddSingleton<IPaymentDetailsProtector, PaymentDetailsProtector>();
         services.AddSingleton<IRescuerPaymentDetailsStore>(sp => new MongoRescuerPaymentDetailsStore(
             sp.GetRequiredService<IMongoDatabase>(), sp.GetRequiredService<IOptions<MongoDbOptions>>().Value));

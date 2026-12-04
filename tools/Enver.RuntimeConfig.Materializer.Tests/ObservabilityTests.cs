@@ -17,10 +17,11 @@ internal static class ObservabilityTests
     {
         // Every fixed operation (except usage and cleanup) is failed, both with and without
         // a historic runtime. The real orchestration, mapping and options are shared.
-        // Preserve the original 70 scenarios. New distinct file phases have their own regression suite.
+        // Preserve the original 70 scenarios. File phases and the optional payment pin
+        // have separate coverage; the unpinned path never visits PaymentKeySecretRead.
         foreach (var phase in Enum.GetValues<DeliveryPhase>().Except([DeliveryPhase.Arguments, DeliveryPhase.TempCleanup,
             DeliveryPhase.TemporaryConfigParseValidation, DeliveryPhase.TemporaryConfigBindingValidation,
-            DeliveryPhase.FinalConfigParseValidation, DeliveryPhase.FinalConfigBindingValidation]))
+             DeliveryPhase.FinalConfigParseValidation, DeliveryPhase.FinalConfigBindingValidation, DeliveryPhase.PaymentKeySecretRead]))
         foreach (var historic in new[] { false, true })
         {
             var runtime = new MemoryRuntime(good, historic);

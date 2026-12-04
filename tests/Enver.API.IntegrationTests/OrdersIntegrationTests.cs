@@ -14,6 +14,7 @@ using Enver.Testing;
 using Microsoft.Extensions.DependencyInjection;
 using MongoDB.Bson;
 using MongoDB.Driver;
+using Xunit.Sdk;
 
 namespace Enver.API.IntegrationTests;
 
@@ -473,8 +474,57 @@ public sealed class OrdersIntegrationTests(AuthenticationDependenciesFixture fix
 
     internal static async Task<JsonDocument> JsonAsync(HttpResponseMessage response, int status)
     {
+        if (status == 201 && (int)response.StatusCode != status &&
+            response.RequestMessage is { Method: var method, RequestUri.AbsolutePath: Root } && method == HttpMethod.Post)
+            throw await CreateOrderStatusMismatch.CaptureAsync(response, status);
+
         Assert.Equal(status, (int)response.StatusCode);
         Assert.Equal("no-store", response.Headers.CacheControl?.ToString());
         return JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+    }
+
+    // Only canonical, sanitized API errors are recorded verbatim. Unexpected bodies
+    // can contain credentials or documents and must not leak into shared TRX artifacts.
+    internal sealed class CreateOrderStatusMismatch(string diagnostic) : XunitException(diagnostic)
+    {
+        internal static async Task<CreateOrderStatusMismatch> CaptureAsync(HttpResponseMessage response, int expected)
+        {
+            var actual = (int)response.StatusCode;
+            var contentType = response.Content.Headers.ContentType;
+            var code = "(not recorded)";
+            var detail = code;
+            var traceId = code;
+            var raw = "(withheld: response did not match the sanitized error contract)";
+            try
+            {
+                var body = await response.Content.ReadAsStringAsync();
+                if (body.Length == 0) raw = "(empty)";
+                else if (contentType?.MediaType == "application/problem+json" && body.Length <= 4096 && actual is 400 or 401 or 409 or 413 or 415 or 429 or 500 or 503)
+                {
+                    using var json = JsonDocument.Parse(body);
+                    var root = json.RootElement;
+                    var problem = ApiProblemDetails.Create(new Microsoft.AspNetCore.Http.DefaultHttpContext(), actual);
+                    if (root.ValueKind == JsonValueKind.Object && root.EnumerateObject().Count() == 6 &&
+                        root.TryGetProperty("status", out var value) && value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out var found) && found == actual &&
+                        Text(root, "type") == problem.Type && Text(root, "title") == problem.Title && Text(root, "detail") == problem.Detail &&
+                        Text(root, "code") == (string)problem.Extensions["code"]! && Text(root, "traceId") is { } trace &&
+                        RequestContextMiddleware.IsAllowedTraceId(trace))
+                    {
+                        code = Text(root, "code")!;
+                        detail = problem.Detail!;
+                        traceId = trace;
+                        raw = body;
+                    }
+                }
+            }
+            catch (Exception error) when (error is JsonException or IOException or HttpRequestException or OperationCanceledException)
+            {
+                raw = $"(unavailable: {error.GetType().Name})";
+            }
+            return new($"POST {Root}: expected HTTP {expected}; actual HTTP {actual}; Content-Type={contentType?.ToString() ?? "(none)"}; code={code}; detail={detail}; traceId={traceId}; raw body={raw}");
+        }
+
+        private static string? Text(JsonElement root, string key) =>
+            root.TryGetProperty(key, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
     }
 }

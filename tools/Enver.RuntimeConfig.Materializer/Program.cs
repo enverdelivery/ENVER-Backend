@@ -42,8 +42,10 @@ internal static class Program
         {
             using var lifetime = runtime;
             trace.Enter(DeliveryPhase.Arguments);
-            if (args.Length != 1 || args[0] is not ("--materialize" or "--validate-runtime"))
+            if (!(args is ["--materialize" or "--validate-runtime"] ||
+                args is ["--materialize", "--payment-key-secret", _, _]))
                 throw new DeliveryFailure("usage-invalid");
+            var paymentPin = args.Length == 4 ? PaymentKeyMaterialization.Pin(args[2], args[3]) : null;
             if (args[0] == "--validate-runtime")
             {
                 trace.EnterValidation(DeliveryPhase.FinalConfigParseValidation, ValidationTarget.FinalFile);
@@ -56,7 +58,7 @@ internal static class Program
                 runtime.Files.Prepare();
                 trace.Enter(DeliveryPhase.AwsCredentials);
                 var reader = await runtime.ResolveCredentials(cancellationToken);
-                var config = await MapAndValidate(reader, cancellationToken, trace);
+                var config = await MapAndValidate(reader, cancellationToken, trace, paymentPin);
                 try { AtomicRuntimeFile.Write(config, trace, runtime.Files); }
                 finally { config.Clear(); }
                 output.WriteLine("{\"status\":\"PASS\",\"instanceRole\":true,\"pins\":true,\"redisMapping\":true,\"mongoMapping\":true,\"hmacMapping\":true,\"jwtRingMapping\":true,\"nonsecretConfig\":true,\"binding\":true,\"atomicWrite\":true,\"permissions\":\"0600\",\"owner\":\"1654:1654\",\"apiStarted\":false}");
@@ -70,7 +72,8 @@ internal static class Program
         }
     }
 
-    internal static async Task<System.Text.Json.Nodes.JsonObject> MapAndValidate(ISecretReader reader, CancellationToken cancellationToken, DeliveryTrace? trace = null)
+    internal static async Task<System.Text.Json.Nodes.JsonObject> MapAndValidate(ISecretReader reader, CancellationToken cancellationToken,
+        DeliveryTrace? trace = null, SecretPin? paymentPin = null)
     {
         trace ??= new();
         var payloads = new Dictionary<string, string>();
@@ -89,6 +92,11 @@ internal static class Program
                 payloads.Add(pin.Name, await reader.Read(pin, cancellationToken));
             }
             var runtime = RuntimeMapping.Map(payloads, trace);
+            if (paymentPin is not null)
+            {
+                trace.Enter(DeliveryPhase.PaymentKeySecretRead);
+                runtime[PaymentKeyMaterialization.Section] = PaymentKeyMaterialization.Parse(await reader.Read(paymentPin, cancellationToken));
+            }
             BindingDiagnostic.InMemory(runtime, trace);
             return runtime;
         }

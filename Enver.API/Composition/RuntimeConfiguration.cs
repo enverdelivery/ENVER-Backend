@@ -5,6 +5,11 @@ namespace Enver.API.Composition;
 public static class RuntimeConfiguration
 {
     public const string Path = "/run/enver/appsettings.Runtime.json";
+    internal const string PaymentKeysSection = "PaymentDetailsEncryption";
+
+    internal static IConfigurationSection? GetPaymentKeys(IConfiguration configuration) =>
+        configuration is IConfigurationRoot root && root.Providers.LastOrDefault() is RuntimeJsonProvider
+            ? configuration.GetSection(PaymentKeysSection) : null;
 
     public static IConfigurationBuilder AddEnverRuntimeConfiguration(this IConfigurationBuilder builder)
     {
@@ -46,7 +51,7 @@ public static class RuntimeConfiguration
     private sealed class RuntimeJsonProvider(JsonConfigurationSource source) : JsonConfigurationProvider(source)
     {
         private static readonly string[] SensitiveRoots =
-            ["Redis:ConnectionString", "MongoDb:ConnectionString", "RateLimiting:PseudonymizationKeyBase64", "Jwt:ActiveKid", "Jwt:Keys"];
+            ["Redis:ConnectionString", "MongoDb:ConnectionString", "RateLimiting:PseudonymizationKeyBase64", "Jwt:ActiveKid", "Jwt:Keys", PaymentKeysSection];
 
         private static bool Sensitive(string? key) => key is not null && SensitiveRoots.Any(root =>
             key.Equals(root, StringComparison.OrdinalIgnoreCase) || key.StartsWith(root + ":", StringComparison.OrdinalIgnoreCase));

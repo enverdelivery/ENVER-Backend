@@ -2,6 +2,9 @@ using System.Text.Json.Nodes;
 using Enver.API.Composition;
 using Enver.API.Configuration;
 using Enver.API.Controllers;
+using Enver.API.Infrastructure.Security;
+using Enver.API.Features.Users.Contracts;
+using System.Security.Cryptography;
 using Enver.API.Observability;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Mvc;
@@ -19,6 +22,67 @@ public sealed class RuntimeStartupContractTests(Xunit.Abstractions.ITestOutputHe
 {
     private const string Canary = "LOCAL-STARTUP-CANARY-NOT-A-SECRET";
     private static string Root => FindRoot();
+
+    [Theory]
+    [InlineData(null, false)]
+    [InlineData("false", false)]
+    [InlineData("invalid", false)]
+    [InlineData("true", true)]
+    public void Payment_keys_require_complete_protected_runtime_and_survive_provider_restart(string? enabled, bool expected)
+    {
+        const string section = "PaymentDetailsEncryption";
+        using var file = new RuntimeFixture();
+        var previousKey = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
+        var newKey = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
+        var fallback = new Dictionary<string, string?> { [$"{section}:Enabled"] = "true",
+            [$"{section}:CurrentVersion"] = "2", [$"{section}:Keys:2"] = newKey };
+        using var defaults = (ConfigurationRoot)Defaults().AddInMemoryCollection(fallback).Build();
+        using var unprotected = new RuntimePaymentDetailsKeys(RuntimeConfiguration.GetPaymentKeys(defaults));
+        Assert.Null(unprotected.CurrentVersion);
+        if (enabled is not null)
+        {
+            file.Document[section] = new JsonObject { ["Enabled"] = enabled, ["CurrentVersion"] = 1,
+                ["Keys"] = new JsonObject { ["1"] = previousKey } };
+            file.Save();
+        }
+        ConfigurationRoot Load() => (ConfigurationRoot)RuntimeConfiguration.AddRuntimeFile(
+            Defaults().AddInMemoryCollection(fallback), file.Path).Build();
+        var owner = Guid.NewGuid();
+        Enver.API.Features.Users.Application.EncryptedPaymentDetails? row;
+        using (var config = Load())
+        {
+            var services = new ServiceCollection();
+            services.AddPaymentDetails(config);
+            using var provider = services.BuildServiceProvider();
+            var ring = provider.GetRequiredService<IPaymentDetailsKeys>();
+            Assert.False(ring.TryGetKey(2, out _));
+            var protector = new PaymentDetailsProtector(ring);
+            Assert.Equal(expected, protector.Available);
+            row = protector.Encrypt(owner, new PaymentPair("Titular Sintetico", "000000000000012344"));
+        }
+        if (!expected) { Assert.Null(row); return; }
+        Assert.NotNull(row);
+        var payment = file.Document[section]!.AsObject();
+        payment["CurrentVersion"] = 2;
+        using (var missingKeyConfig = SaveAndLoad())
+        using (var missing = new RuntimePaymentDetailsKeys(RuntimeConfiguration.GetPaymentKeys(missingKeyConfig)))
+            Assert.Null(missing.CurrentVersion); // Cannot borrow version 2 from earlier providers.
+
+        payment["Keys"]!["2"] = newKey;
+        using var restarted = SaveAndLoad();
+        using var rotated = new RuntimePaymentDetailsKeys(RuntimeConfiguration.GetPaymentKeys(restarted));
+        Assert.Equal(2, rotated.CurrentVersion);
+        var decrypt = new PaymentDetailsProtector(rotated);
+        Assert.True(decrypt.Decrypt(owner, row)?.Clabe == "000000000000012344");
+        Assert.Null(decrypt.Decrypt(Guid.NewGuid(), row));
+        payment["Keys"]!["2"] = "invalid";
+        using var invalidConfig = SaveAndLoad();
+        using var invalid = new RuntimePaymentDetailsKeys(RuntimeConfiguration.GetPaymentKeys(invalidConfig));
+        Assert.Null(invalid.CurrentVersion);
+        Assert.False(invalid.TryGetKey(1, out _));
+
+        ConfigurationRoot SaveAndLoad() { file.Save(); return Load(); }
+    }
 
     [Fact]
     public void Absolute_runtime_is_required_final_provider_with_no_reload_and_no_inherited_key_ring_tail()
