@@ -1,4 +1,5 @@
 using System.Net;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Amazon;
@@ -10,7 +11,12 @@ using Enver.API.Composition;
 using Microsoft.Extensions.Configuration;
 
 var count = 0;
-void Assert(bool condition) { if (!condition) throw new Exception("Test assertion failed (no payload)."); count++; }
+void Assert(bool condition, [CallerLineNumber] int line = 0)
+{ if (!condition) throw new Exception($"Test assertion failed at Program.cs:{line} (no payload)."); count++; }
+string[] sections = ["Redis", "MongoDb", "RateLimiting", "AuthenticationSecurityAuthority",
+    "AuthenticationComposition", "Media", "RescuerEnrollment", "Jwt", "AiModeration"];
+static bool HasSections(JsonObject value, IEnumerable<string> expected) =>
+    value.Select(p => p.Key).Order(StringComparer.Ordinal).SequenceEqual(expected.Order(StringComparer.Ordinal));
 const string canary = "LOCAL-CANARY-never-a-secret";
 var good = new Dictionary<string, string>
 {
@@ -20,7 +26,7 @@ var good = new Dictionary<string, string>
     ["jwt"] = JsonSerializer.Serialize(new { activeKid = "local", keys = new[] { new { kid = "local", keyBase64 = Convert.ToBase64String(Enumerable.Repeat((byte)2, 32).ToArray()) } } })
 };
 var runtime = await Enver.RuntimeConfig.Materializer.Program.MapAndValidate(new FakeReader(good), default);
-Assert(runtime.Count == 9);
+Assert(HasSections(runtime, sections));
 Assert(runtime["AiModeration"]?["Enabled"]?.GetValue<bool>() == false);
 Assert(runtime["AiModeration"]?["Text"]?["Region"]?.GetValue<string>() == runtime["Media"]?["Region"]?.GetValue<string>());
 Assert(runtime["AiModeration"]?["Image"]?["ModelVersion"]?.GetValue<string>() == "7.0");
@@ -29,10 +35,13 @@ var withModeration = await Enver.RuntimeConfig.Materializer.Program.MapAndValida
 Assert(withModeration["AiModeration"]?["Enabled"]?.GetValue<bool>() == true);
 Assert(withModeration["AiModeration"]?["Text"]?["GuardrailVersion"]?.GetValue<string>() == "7");
 Assert(withModeration["AiModeration"]?["Image"]?["MinConfidence"]?.GetValue<float>() == 80.5f);
+Assert(HasSections(withModeration, sections));
+Assert(sections.Where(name => name != "AiModeration").All(name => JsonNode.DeepEquals(runtime[name], withModeration[name])));
 Assert(runtime["RateLimiting"]!["MaxActivePartitions"]!.GetValue<int>() == 5000);
 Assert(runtime["AuthenticationComposition"]!["QuotaGeneration"]!.GetValue<string>() == RuntimeMapping.Generation);
 Assert(runtime["Redis"]!["NamespacePrefix"]!.GetValue<string>() == "enver:development");
 Assert(runtime["MongoDb"]!["DatabaseName"]!.GetValue<string>() == "enver_development");
+Assert(runtime["Jwt"]?["ActiveKid"]?.GetValue<string>() == "local" && runtime["Jwt"]?["Keys"]?.AsArray().Count == 1);
 // Fake earlier providers cannot override the final runtime provider (same API extension).
 using (var memory = new MemoryStream(JsonSerializer.SerializeToUtf8Bytes(runtime)))
 {
@@ -68,7 +77,7 @@ using (var fake = new FakeSecretsClient(good))
 {
     var mapped = await Enver.RuntimeConfig.Materializer.Program.MapAndValidate(new PinnedSecretReader(fake), default);
     Assert(fake.Calls.SequenceEqual(Pins.All));
-    Assert(mapped.Count == 8);
+    Assert(HasSections(mapped, sections) && JsonNode.DeepEquals(mapped, runtime));
     fake.BadVersion = true;
     await MustFail(new PinnedSecretReader(fake));
     fake.BadVersion = false; fake.Throw = true;
@@ -87,8 +96,7 @@ try
 finally { Console.SetOut(old); }
 Assert(secretValues.All(s => !captured.ToString().Contains(s, StringComparison.Ordinal)));
 // Only nonsecret pin metadata is permitted in argv; payloads arrive from the pinned reader.
-if (count != 47) throw new Exception("Existing assertion count changed.");
-Console.WriteLine($"Existing assertions: {count}/{count} PASS; canary leak checks PASS; AWS/network/API/Redis/Dynamo calls=0.");
+Console.WriteLine($"Runtime contract and pin assertions: {count}/{count} PASS; canary leak checks PASS; AWS/network/API/Redis/Dynamo calls=0.");
 Assert(runtime[PaymentKeyMaterialization.Section] is null);
 var paymentPin = PaymentKeyMaterialization.Pin(
     "arn:aws:secretsmanager:us-east-1:926925605666:secret:enver/dev/api/payment-details-Aa12Bb",
@@ -98,10 +106,12 @@ var withPayment = new Dictionary<string, string>(good) { [paymentPin.Name] =
     JsonSerializer.Serialize(new { Enabled = true, CurrentVersion = 1, Keys = new Dictionary<string, string> { ["1"] = testKey } }) };
 using (var paymentClient = new FakeSecretsClient(withPayment, paymentPin))
 {
-    var mapped = await Enver.RuntimeConfig.Materializer.Program.MapAndValidate(new PinnedSecretReader(paymentClient), default, paymentPin: paymentPin);
+    var mapped = await Enver.RuntimeConfig.Materializer.Program.MapAndValidate(new PinnedSecretReader(paymentClient), default,
+        paymentPin: paymentPin, moderation: moderation);
     Assert(paymentClient.Calls.SequenceEqual(Pins.All.Append(paymentPin)));
-    Assert(mapped.Count == runtime.Count + 1);
+    Assert(HasSections(mapped, sections.Append(PaymentKeyMaterialization.Section)));
     Assert(mapped[PaymentKeyMaterialization.Section]?["Keys"]?["1"]?.GetValue<string>() == testKey);
+    Assert(sections.All(name => JsonNode.DeepEquals(mapped[name], withModeration[name])));
 }
 foreach (var badPayment in new[] { "{\"Enabled\":false}", "{\"Enabled\":true,\"Enabled\":false}",
     "{\"Enabled\":true,\"CurrentVersion\":2,\"Keys\":{\"1\":\"" + testKey + "\"}}" })
@@ -131,6 +141,20 @@ Assert(enabledRuntime["RescuerEnrollment"]!["Enabled"]!.GetValue<bool>());
 enabledRuntime["RescuerEnrollment"]!["Enabled"] = false;
 Assert(JsonNode.DeepEquals(enabledRuntime, runtime));
 Console.WriteLine("Runtime projection and both 010 variants: 5/5 assertions PASS.");
+
+// The host adds AuthenticationTransport after materialization; model that merge locally,
+// without reading the host overlay or exercising any network or origin credential.
+foreach (var source in new[] { runtime, withModeration })
+{
+    var overlaid = source.DeepClone().AsObject();
+    overlaid["AuthenticationTransport"] = JsonNode.Parse("""
+        {"AllowLocalHttp":false,"DirectConnectionApproved":false,"CloudFront":{"Enabled":true,"OriginSecret":"synthetic-local-overlay-fixture-only"}}
+        """);
+    BindingDiagnostic.InMemory(overlaid);
+    Assert(overlaid["AuthenticationTransport"]?["CloudFront"]?["Enabled"]?.GetValue<bool>() == true);
+    Assert(sections.All(name => JsonNode.DeepEquals(overlaid[name], source[name])));
+}
+Console.WriteLine("PASS CloudFront overlay coexistence (synthetic binding only)");
 await ObservabilityTests.Run(good, secretValues);
 await ConfigParseRegressionTests.Run(good, secretValues);
 await IdentityContractTests.Run();

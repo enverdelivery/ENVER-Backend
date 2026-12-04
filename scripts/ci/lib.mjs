@@ -119,9 +119,19 @@ export function parseTrx(xml) {
 export function aggregate(expected, results, needs, scope, id = identity()) {
   const rows = [];
   for (const control of expected) {
-    const r = results.find(r => r.control === control);
+    const matches = results.filter(r => r.control === control);
+    const job = needs[control]?.result;
+    if (control === 'docker_build' && job === 'skipped') {
+      requireThat(needs.detect_changes?.result === 'success' && scope.docker_build === false,
+        'UNEXPECTED_JOB_STATE_' + control);
+      requireThat(matches.length === 0, 'UNEXPECTED_SKIPPED_CI_RESULT_' + control);
+      rows.push({control, state: 'NOT APPLICABLE', reason: 'PATH_SCOPE'});
+      continue;
+    }
+    requireThat(job === 'success', 'UNEXPECTED_JOB_STATE_' + control);
+    requireThat(matches.length === (control === 'runtime_tool_tests' ? 2 : 1), 'MISSING_OR_DUPLICATE_CI_RESULT_' + control);
+    const [r] = matches;
     requireThat(r && r.repository === id.repository && r.sha === id.sha && r.run === id.run && r.attempt === id.attempt && r.policyHash === policyHash, 'MISSING_OR_FOREIGN_' + control);
-    requireThat(needs[control]?.result === 'success', 'UNEXPECTED_JOB_STATE_' + control);
     requireThat(r.state === 'PASS' || (r.state === 'NOT APPLICABLE' && scope[control] === false && r.reason === 'PATH_SCOPE'), 'CONTROL_NOT_ACCEPTED_' + control);
     rows.push({control, state: r.state, hash: sha256(JSON.stringify(r))});
   }

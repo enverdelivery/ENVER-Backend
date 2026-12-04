@@ -303,11 +303,11 @@ async function gate() {
   const id = identity(), s = scope(), needs = JSON.parse(process.env.NEEDS_JSON || '{}');
   const results = filesBelow(evidence).filter(p => p.endsWith('.json') && !p.includes(path.sep + 'image' + path.sep)).map(readJson).filter(r => r.control);
   requireThat(results.every(r => ['repository', 'sha', 'run', 'attempt'].every(k => r[k] === id[k]) && r.policyHash === policyHash), 'FOREIGN_CI_RESULT');
-  for (const control of controls) requireThat(results.filter(r => r.control === control).length === (control === 'runtime_tool_tests' ? 2 : 1), 'MISSING_OR_DUPLICATE_CI_RESULT_' + control);
   // Matrix results retain independent platform identities; neither runner may silently disappear.
   if (s.runtime_tool_tests) {
     const runtime = results.filter(r => r.control === 'runtime_tool_tests');
-    requireThat(runtime.length === 2 && ['linux', 'win32'].every(p => runtime.some(r => r.details.platform === p)) && runtime.every(r => r.state === 'PASS'), 'RUNTIME_MATRIX_INCOMPLETE');
+    requireThat(runtime.length === 2 && ['linux', 'win32'].every(p => runtime.some(r => r.state === 'PASS' && r.details?.platform === p &&
+      policy.runtimeProjects[p].every(project => r.details.suites?.some(suite => suite.project === project && suite.state === 'PASS')))), 'RUNTIME_MATRIX_INCOMPLETE');
   }
   const rows = aggregate(controls, results, needs, s, id);
   requireThat(needs.detect_changes?.result === 'success', 'DETECT_CHANGES_FAILED');
