@@ -167,8 +167,15 @@ public sealed class DeliveryIntegrationTests(AuthenticationDependenciesFixture f
         var iteration = 0;
         var phase = "fixture";
         void Log(string message) => output.WriteLine($"Delivery {iteration}/{iterations} {phase}: {message}");
-        using var actor = new Mongo026Actor(scope, text => Log($"A {text}"), traceIndexInitialization: true, traceTransactionOutcome: true);
-        using var peer = new Mongo026Actor(scope, text => Log($"B {text}"), traceTransactionOutcome: true);
+        var raceWriteConflicts = new int[2];
+        void Trace(int contender, string text)
+        {
+            Log($"{(contender == 0 ? "A" : "B")} {text}");
+            if (phase == "race" && text == "Mongo update MongoCommandException code=112 TransientTransactionError")
+                Interlocked.Increment(ref raceWriteConflicts[contender]);
+        }
+        using var actor = new Mongo026Actor(scope, text => Trace(0, text), traceIndexInitialization: true, traceTransactionOutcome: true);
+        using var peer = new Mongo026Actor(scope, text => Trace(1, text), traceTransactionOutcome: true);
         await Mongo026Evidence.WarmAsync(actor.Client);
         await Mongo026Evidence.WarmAsync(peer.Client);
         var first = new MongoOrderStore(actor.Database, scope.Options);
@@ -210,17 +217,35 @@ public sealed class DeliveryIntegrationTests(AuthenticationDependenciesFixture f
         Log("PASS");
 
         phase = "race";
+        Array.Clear(raceWriteConflicts);
         var start = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var a = Compete(b => first.AdvanceDeliveryAsync(order.Id, rescuerA, OrderDeliveryAction.Accept, now.AddMilliseconds(1), b));
-        var b = Compete(budget => competeWithCancel
-            ? second.CancelPublishedAsync(order.Id, owner, now.AddMilliseconds(2), budget)
-            : second.AdvanceDeliveryAsync(order.Id, rescuerB, OrderDeliveryAction.Accept, now.AddMilliseconds(2), budget));
+        Task<OrderStoreResult<Order>> WriteA(RequestBudget b) =>
+            first.AdvanceDeliveryAsync(order.Id, rescuerA, OrderDeliveryAction.Accept, now.AddMilliseconds(1), b);
+        Task<OrderStoreResult<Order>> WriteB(RequestBudget b) => competeWithCancel
+            ? second.CancelPublishedAsync(order.Id, owner, now.AddMilliseconds(2), b)
+            : second.AdvanceDeliveryAsync(order.Id, rescuerB, OrderDeliveryAction.Accept, now.AddMilliseconds(2), b);
+        var a = Compete(WriteA);
+        var b = Compete(WriteB);
         start.SetResult();
         var results = await Task.WhenAll(a, b);
         Log($"A={results[0].Status} B={results[1].Status}");
         var winner = Assert.Single(results, x => x.Status == OrderStoreStatus.Confirmed).Value!;
-        Assert.Null(Assert.Single(results, x => x.Status == OrderStoreStatus.Missing).Value);
+        var loser = results[0].Status == OrderStoreStatus.Confirmed ? 1 : 0;
+        Assert.Null(results[loser].Value);
         Assert.Equal(winner, (await second.FindOwnedAsync(order.Id, owner, setup)).Value);
+        if (results[loser].Status == OrderStoreStatus.Unavailable)
+        {
+            // The bounded boundary can exhaust all three attempts before the winner commits.
+            // Accept only positively observed write-conflict exhaustion, not arbitrary 503s.
+            Assert.Equal(3, Volatile.Read(ref raceWriteConflicts[loser]));
+            phase = "loser-replay";
+            using var replayBudget = new RequestBudget(10000, default);
+            var replay = await (loser == 0 ? WriteA(replayBudget) : WriteB(replayBudget));
+            Assert.Equal(OrderStoreStatus.Missing, replay.Status);
+            Assert.Null(replay.Value);
+            Assert.Equal(winner, (await second.FindOwnedAsync(order.Id, owner, setup)).Value);
+        }
+        else Assert.Equal(OrderStoreStatus.Missing, results[loser].Status);
         if (competeWithCancel && results[1].Status == OrderStoreStatus.Confirmed)
         {
             Assert.Equal(OrderStatus.Cancelled, winner.Status);

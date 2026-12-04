@@ -27,9 +27,30 @@ internal sealed class MongoAccountMediaCleanup(IMongoDatabase database, MongoDbO
         Builders<BsonDocument>.Filter.Exists(field, false) | Builders<BsonDocument>.Filter.In(field + ".state",
             new[] { MongoMediaReservationStore.CopyCompleted, MongoMediaReservationStore.CopyRejected });
 
-    internal static bool IsManagedBySubject(Guid subject, Candidate candidate) => candidate.Reservation is { } row &&
+    private static bool IsManagedBySubject(Guid subject, Candidate candidate) => candidate.Reservation is { } row &&
         row.GetValue(MongoMediaReservationStore.Managed, false).Equals(BsonBoolean.True) &&
         row.GetValue("ownerId", BsonNull.Value).Equals(Uuid(subject));
+
+    internal async Task<bool> ConfirmExternalFenceAsync(Plan plan, IAccountDeletionDrain? drain, CancellationToken token)
+    {
+        if (token.IsCancellationRequested) return false;
+        var targets = new List<AccountDeletionDrainTarget>();
+        foreach (var candidate in plan.Candidates)
+        {
+            if (IsManagedBySubject(plan.Subject, candidate)) continue;
+            if (drain is null || ValidatedKeys(candidate.Id, candidate.Reservation) is not [var staging, var final])
+                return false;
+            // The legacy production writer omitted this field; the managed endpoint always writes true.
+            // Ambiguous markers and other actors are never covered by the DEV exception.
+            var row = candidate.Reservation!;
+            targets.Add(new(staging, final, !row.Contains(MongoMediaReservationStore.Managed) &&
+                row["ownerId"].Equals(Uuid(plan.Subject))));
+        }
+        if (targets.Count == 0) return !token.IsCancellationRequested;
+        var decision = await drain!.EvaluateAsync(plan.Subject, targets.AsReadOnly(), token);
+        return !token.IsCancellationRequested && (decision == AccountDeletionDrainDecision.Confirmed ||
+            decision == AccountDeletionDrainDecision.AcceptedLegacyMigrationRisk && targets.All(x => x.IsOwnedLegacyReservation));
+    }
 
     // Call only with the committed inventory from 009, before any cleanup. No writes here.
     internal async Task<Plan?> PrepareAsync(Guid subject, SharedAccountPurgeResult inventory, bool drainConfirmed, CancellationToken token)
@@ -88,8 +109,8 @@ internal sealed class MongoAccountMediaCleanup(IMongoDatabase database, MongoDbO
         return new Plan(subject, candidates);
     }
 
-    // drainConfirmed is an attestation that business writers are blocked and in-flight reference writers
-    // and object-producing operations are closed. Checking Mongo cannot establish that guarantee by itself.
+    // The caller has blocked current writers and evaluated the external fence. In DEV the latter may
+    // cover expired historical grants by policy rather than by proof of historical S3 termination.
     internal async Task<MediaCleanupOutcome> ExecuteAsync(Plan plan, Candidate candidate, bool drainConfirmed, CancellationToken token)
     {
         if (!drainConfirmed || !plan.Candidates.Contains(candidate)) return MediaCleanupOutcome.Unavailable;
@@ -110,9 +131,12 @@ internal sealed class MongoAccountMediaCleanup(IMongoDatabase database, MongoDbO
         catch (Exception ex) when (DependencyFailure(ex)) { return MediaCleanupOutcome.Unavailable; }
     }
 
-    private async Task<bool> IsReferencedAsync(Guid id, CancellationToken token) =>
-        await Rows(MongoOrderStore.CollectionName).Find(new BsonDocument("mediaId", Uuid(id))).AnyAsync(token) ||
-        await Rows(MongoReportStore.CollectionName).Find(new BsonDocument("mediaId", Uuid(id))).AnyAsync(token);
+    private async Task<bool> IsReferencedAsync(Guid id, CancellationToken token)
+    {
+        var filter = MongoSharedAccountPurge.MediaReferences([Uuid(id)]);
+        return await Rows(MongoOrderStore.CollectionName).Find(filter).AnyAsync(token) ||
+            await Rows(MongoReportStore.CollectionName).Find(filter).AnyAsync(token);
+    }
 
     private async Task<bool> ReservationIsClosedAsync(Candidate candidate, CancellationToken token)
     {
@@ -121,7 +145,7 @@ internal sealed class MongoAccountMediaCleanup(IMongoDatabase database, MongoDbO
             Builders<BsonDocument>.Filter.And(Id(candidate.Id), WritesClosed)).AnyAsync(token));
     }
 
-    private string[] ValidatedKeys(Guid id, BsonDocument? row)
+    internal string[] ValidatedKeys(Guid id, BsonDocument? row)
     {
         if (id == Guid.Empty || row is null || !row["_id"].Equals(Uuid(id)) ||
             row.GetValue("ownerId", BsonNull.Value) is not BsonBinaryData owner ||

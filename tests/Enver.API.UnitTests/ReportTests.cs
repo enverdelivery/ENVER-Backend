@@ -86,7 +86,9 @@ public sealed class ReportTests
         var reports = new ReportEvidenceService(orders, fixture, Root);
         using var budget = new RequestBudget(3000, default);
         var input = new ReportInput(Category, "texto privado", fixture.Id);
-        var row = new Report(Guid.NewGuid(), Guid.NewGuid(), author, Guid.NewGuid(), input.Category, input.Description, fixture.Id, DateTime.UtcNow);
+        var rescuer = Guid.NewGuid();
+        fixture.ActiveCounterpart = rescuer;
+        var row = new Report(Guid.NewGuid(), Guid.NewGuid(), author, rescuer, input.Category, input.Description, fixture.Id, DateTime.UtcNow);
         var orderKey = Guid.NewGuid();
 
         Task<MediaAttachment> Order() => orders.PrepareAsync(author, fixture.Id, orderKey, "fingerprint", budget);
@@ -106,6 +108,10 @@ public sealed class ReportTests
             Assert.StartsWith("https://media.invalid/", signature.Url);
             fixture.FailSigning = true;
             Assert.Equal((true, null), await reports.SignAsync(row, budget));
+            var signs = fixture.Signs;
+            fixture.ActiveCounterpart = null;
+            Assert.Equal((false, null), await reports.SignAsync(row, budget));
+            Assert.Equal(signs, fixture.Signs);
         }
         else
         {
@@ -162,6 +168,7 @@ public sealed class ReportTests
         public Guid Id => reservation.MediaId;
         public int Heads, Copies, Signs;
         public bool FailSigning;
+        public Guid? ActiveCounterpart;
         public Func<CancellationToken, Task>? BeforeCopy;
 
         public MediaFixture(Guid author)
@@ -174,7 +181,7 @@ public sealed class ReportTests
         }
 
         public Task<MediaLookup> CheckActiveOwnerAsync(Guid owner, RequestBudget budget) =>
-            Task.FromResult(owner == reservation.OwnerId ? MediaLookup.Found : MediaLookup.AccessDenied);
+            Task.FromResult(owner == reservation.OwnerId || owner == ActiveCounterpart ? MediaLookup.Found : MediaLookup.AccessDenied);
         public Task<bool> StartCopyAsync(Guid owner, Guid mediaId, Guid attempt, DateTime startedAt, RequestBudget budget) => Task.FromResult(true);
         public Task FinishCopyAsync(Guid owner, Guid mediaId, Guid attempt, MediaCopyOutcome outcome, RequestBudget budget) => Task.CompletedTask;
 

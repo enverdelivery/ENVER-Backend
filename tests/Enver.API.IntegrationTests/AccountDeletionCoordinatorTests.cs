@@ -62,7 +62,17 @@ public sealed class AccountDeletionCoordinatorTests(AuthenticationDependenciesFi
             } : null;
 
         var first = await coordinator.ExecuteAsync(subject, ct, loseAck);
-        if (scenario is "active" or "no-drain" or "ack-aborted")
+        if (scenario == "no-drain")
+        {
+            Assert.Equal(AccountDeletionStageOutcome.Unavailable, first);
+            Assert.Empty(storage.Calls);
+            var pending = await PlanAsync();
+            Assert.False(pending["completed"].AsBoolean);
+            Assert.True(await reservations.Find(new BsonDocument("_id", Uuid(mediaId))).AnyAsync(ct));
+            Assert.Equal(UserStatus.DeletionLocked, (await scope.Users.Find(x => x.Id == subject).SingleAsync(ct)).Status);
+            return;
+        }
+        if (scenario is "active" or "ack-aborted")
         {
             Assert.Equal(scenario == "active" ? AccountDeletionStageOutcome.ActiveDeliveryConflict : AccountDeletionStageOutcome.Unavailable, first);
             Assert.Empty(storage.Calls);
@@ -111,7 +121,8 @@ public sealed class AccountDeletionCoordinatorTests(AuthenticationDependenciesFi
 
     private sealed class Drain(bool confirmed) : IAccountDeletionDrain
     {
-        public Task<bool> ConfirmAsync(Guid subject, CancellationToken token) => Task.FromResult(confirmed);
+        public Task<AccountDeletionDrainDecision> EvaluateAsync(Guid subject, IReadOnlyList<AccountDeletionDrainTarget> targets,
+            CancellationToken token) => Task.FromResult(confirmed ? AccountDeletionDrainDecision.Confirmed : AccountDeletionDrainDecision.Unavailable);
     }
 
     private static BsonBinaryData Uuid(Guid id) => new(id, GuidRepresentation.Standard);
