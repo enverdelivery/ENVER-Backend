@@ -111,6 +111,7 @@ internal sealed class RegistrationTestScope : IAsyncDisposable
             configureServices?.Invoke(services);
         }));
         hosts.Add(host);
+        MongoDiagnosticCapture.HostCreated();
         var client = host.CreateClient(); clients.Add(client);
         return client;
     }
@@ -127,6 +128,8 @@ internal sealed class RegistrationTestScope : IAsyncDisposable
     }
     internal async Task AssertProblemAsync(HttpResponseMessage response, int status, string code)
     {
+        if (status != 503 && (int)response.StatusCode == 503)
+            await MongoDiagnosticCapture.UnexpectedAsync("HTTP_PROBLEM");
         Assert.Equal(status, (int)response.StatusCode);
         Assert.Equal("no-store", response.Headers.CacheControl?.ToString());
         Assert.Equal("application/problem+json", response.Content.Headers.ContentType?.MediaType);
@@ -179,7 +182,11 @@ internal sealed class RegistrationTestScope : IAsyncDisposable
         finally
         {
             foreach (var client in clients) client.Dispose();
-            foreach (var host in hosts.AsEnumerable().Reverse()) await host.DisposeAsync();
+            foreach (var host in hosts.AsEnumerable().Reverse())
+            {
+                await host.DisposeAsync();
+                MongoDiagnosticCapture.HostDisposed();
+            }
             foreach (var owner in owners.AsEnumerable().Reverse()) await owner.DisposeAsync();
             await authority.DisposeAsync();
         }

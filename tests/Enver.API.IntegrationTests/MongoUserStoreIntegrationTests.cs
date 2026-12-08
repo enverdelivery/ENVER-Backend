@@ -221,7 +221,8 @@ internal sealed class Mongo024IntegrationScope : IAsyncDisposable
         var settings = MongoClientFactory.CreateSettings(Options);
         settings.ClusterConfigurator = builder =>
         {
-        builder.Subscribe<CommandStartedEvent>(command =>
+            MongoDiagnosticCapture.Attach(builder);
+            builder.Subscribe<CommandStartedEvent>(command =>
         {
             if (command.DatabaseNamespace.DatabaseName != Options.DatabaseName) return;
             if (diagnosticOutput is not null)
@@ -261,6 +262,7 @@ internal sealed class Mongo024IntegrationScope : IAsyncDisposable
         }
         };
         Client = new MongoClient(settings);
+        MongoDiagnosticCapture.Created(Client);
         Database = Client.GetDatabase(Options.DatabaseName);
         Users = Database.GetCollection<UserDocument>("users");
         Store = new MongoUserStore(Database, Options);
@@ -377,6 +379,7 @@ internal sealed class Mongo024IntegrationScope : IAsyncDisposable
         finally
         {
             Client.Dispose();
+            MongoDiagnosticCapture.Disposed();
             while (diagnosticLines.TryDequeue(out var line)) diagnosticOutput?.Invoke(line);
         }
     }

@@ -28,6 +28,16 @@ public sealed class AuthenticationDependenciesFixture : IAsyncLifetime
     public const string DynamoDbImage = "amazon/dynamodb-local:3.1.0@sha256:7ef4a2c45b58c2901e70a4f28e0953a422c2c631baaaf5e2c15e0805740c7752";
     public const string RyukImage = "testcontainers/ryuk:0.14.0@sha256:7c1a8a9a47c780ed0f983770a662f80deb115d95cce3e2daa3d12115b8cd28f0";
     public const string ReplicaSetName = "rs0";
+    internal static Action<AuthenticationDependenciesFixture>? MongoDiagnosticReady { get; set; }
+
+    internal async Task<string?> MongoDiagnosticSnapshotAsync(CancellationToken token)
+    {
+        // Testcontainer only. Never forward shell stderr, command output on failure, or server documents.
+        if (_mongo is null || _mongoCleanupStarted) return null;
+        const string marker = "ENVER_MONGO_SAMPLE ";
+        var result = await _mongo.ExecScriptAsync("const a=db.getSiblingDB('admin'); const h=a.runCommand({hello:1}); const r=a.runCommand({replSetGetStatus:1}); const c=a.runCommand({serverStatus:1}).connections; const n=x=>x==null?null:Number(x); print('ENVER_MONGO_SAMPLE '+JSON.stringify({primary:h.ok===1?h.isWritablePrimary:null,healthy:r.ok===1?r.members.filter(m=>n(m.health)===1).length:null,current:n(c?.current),active:n(c?.active),available:n(c?.available),total:n(c?.totalCreated)}));", token);
+        return result.ExitCode == 0 ? result.Stdout.Split('\n').LastOrDefault(l => l.StartsWith(marker, StringComparison.Ordinal))?[marker.Length..].Trim() : null;
+    }
     public const long RedisMaxMemoryBytes = 64L * 1024 * 1024;
 
     private readonly CancellationTokenSource _lifetimeCancellation = new(TimeSpan.FromMinutes(10));
@@ -98,6 +108,7 @@ public sealed class AuthenticationDependenciesFixture : IAsyncLifetime
             await VerifyRedisAsync(token);
             await VerifyDynamoDbAsync(token);
             await CreateDynamoDbTableAsync(token);
+            MongoDiagnosticReady?.Invoke(this);
         }
         catch (Exception exception)
         {

@@ -213,6 +213,7 @@ internal sealed class Mongo026Actor : IDisposable
         var settings = MongoClientFactory.CreateSettings(scope.Options);
         settings.ClusterConfigurator = builder =>
         {
+            MongoDiagnosticCapture.Attach(builder);
             if (observeIndexSuccess is not null)
                 builder.Subscribe<CommandSucceededEvent>(command =>
                 {
@@ -265,6 +266,7 @@ internal sealed class Mongo026Actor : IDisposable
             });
         };
         Client = new MongoClient(settings);
+        MongoDiagnosticCapture.Created(Client);
         Database = Client.GetDatabase(scope.Options.DatabaseName);
         Store = new MongoUserStore(Database, scope.Options);
     }
@@ -274,5 +276,9 @@ internal sealed class Mongo026Actor : IDisposable
     public ConcurrentQueue<bool> UpdateConcerns { get; } = new();
     public ConcurrentQueue<bool> UpdateAcks { get; } = new();
     public int ReadCommands => readCommands;
-    public void Dispose() => Client.Dispose();
+    public void Dispose()
+    {
+        Client.Dispose();
+        MongoDiagnosticCapture.Disposed();
+    }
 }

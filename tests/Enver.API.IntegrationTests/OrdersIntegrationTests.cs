@@ -603,6 +603,9 @@ public sealed class OrdersIntegrationTests(AuthenticationDependenciesFixture fix
 
     internal static async Task<JsonDocument> JsonAsync(HttpResponseMessage response, int status)
     {
+        if (status != 503 && (int)response.StatusCode == 503)
+            await MongoDiagnosticCapture.UnexpectedAsync(status == 201 && response.RequestMessage is { Method: var m, RequestUri.AbsolutePath: Root } && m == HttpMethod.Post
+                ? "CREATE_ORDER" : "HTTP_JSON");
         if (status == 201 && (int)response.StatusCode != status &&
             response.RequestMessage is { Method: var method, RequestUri.AbsolutePath: Root } && method == HttpMethod.Post)
             throw await CreateOrderStatusMismatch.CaptureAsync(response, status);
