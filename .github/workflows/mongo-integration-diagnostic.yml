@@ -17,7 +17,7 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          fetch-depth: 2
+          fetch-depth: 3
           persist-credentials: false
       - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
         with:
@@ -27,7 +27,9 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^)" = 9e977847829e6ea3e0aec4beade8095d127df842
+          test "$(git rev-parse HEAD^)" = 4cf7059b59d2ac4e78dc1daa0a303d97650dab7d
+          test "$(git rev-parse HEAD~2)" = 9e977847829e6ea3e0aec4beade8095d127df842
+          git diff --quiet HEAD^ HEAD -- . ':(exclude).github/workflows/mongo-integration-diagnostic.yml'
           test "$(dotnet --version)" = 10.0.403
           private="$RUNNER_TEMP/mongo-private"
           safe="$RUNNER_TEMP/mongo-safe"
