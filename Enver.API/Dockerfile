@@ -1,13 +1,8 @@
 # Consulte https://aka.ms/customizecontainer para aprender a personalizar su contenedor de depuración y cómo Visual Studio usa este Dockerfile para compilar sus imágenes para una depuración más rápida.
 
 # Esta fase se usa cuando se ejecuta desde VS en modo rápido (valor predeterminado para la configuración de depuración)
-FROM mcr.microsoft.com/dotnet/aspnet@sha256:bfd912c83295ce66d4b706ebb8541b9f14259b0e76fbb88b2751f58ce2399d2e AS base
-USER root
-RUN apt-get update \
-    && DEBIAN_FRONTEND=noninteractive apt-get install --only-upgrade --no-install-recommends -y \
-        libc6=2.39-0ubuntu8.12 \
-        libc-bin=2.39-0ubuntu8.12 \
-    && rm -rf /var/lib/apt/lists/*
+# .NET 10.0.15 on Ubuntu 24.04, linux/amd64; includes the previously layered glibc fix.
+FROM mcr.microsoft.com/dotnet/aspnet@sha256:081617753619f9111e62790524909f9126e2a0fe3846dd0a25a4abd53be8b35f AS base
 USER 1654:1654
 WORKDIR /app
 EXPOSE 8080

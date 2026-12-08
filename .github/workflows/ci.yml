@@ -186,6 +186,46 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+        with:
+          global-json-file: global.json
+      - name: Package standalone runtime materializer (Linux x64)
+        run: |
+          set -euo pipefail
+          project=tools/Enver.RuntimeConfig.Materializer/Enver.RuntimeConfig.Materializer.csproj
+          publish="$RUNNER_TEMP/enver-materializer-publish"
+          bundle="$RUNNER_TEMP/enver-evidence/materializer"
+          mkdir -p "$bundle"
+          dotnet restore "$project" --locked-mode \
+            "-p:CustomAfterMicrosoftCommonTargets=$PWD/scripts/ci/RuntimeToolRestore.targets" \
+            -p:SelfContained=true -p:RuntimeFrameworkVersion=10.0.15
+          dotnet publish "$project" --no-restore -c Release -r linux-x64 --self-contained true \
+            -p:RuntimeFrameworkVersion=10.0.15 -o "$publish"
+          name=Enver.RuntimeConfig.Materializer
+          for file in "$name" "$name.dll" "$name.deps.json" "$name.runtimeconfig.json" libhostfxr.so libcoreclr.so; do
+            test -s "$publish/$file"
+          done
+          test -x "$publish/$name"
+          # Invalid argv exits before filesystem or credential resolution; smoke-test the apphost offline.
+          status=0
+          env -i PATH=/usr/bin:/bin AWS_EC2_METADATA_DISABLED=true "$publish/$name" --invalid > "$RUNNER_TEMP/materializer-smoke.json" || status=$?
+          test "$status" -eq 2
+          archive="$bundle/enver-runtime-config-materializer-linux-x64.tar.gz"
+          tar -C "$publish" --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -cf - . | gzip -n > "$archive"
+          jq -n --arg sha "$(git rev-parse HEAD)" --arg tree "$(git rev-parse 'HEAD^{tree}')" \
+            --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
+            --arg archive "$(basename "$archive")" --arg archiveSha256 "$(sha256sum "$archive" | cut -d' ' -f1)" \
+            --arg executableSha256 "$(sha256sum "$publish/$name" | cut -d' ' -f1)" \
+            '{sourceSha:$sha,tree:$tree,ciRun:$run,ciAttempt:$attempt,os:"linux",architecture:"x64",archive:$archive,archiveSha256:$archiveSha256,executableSha256:$executableSha256}' \
+            > "$bundle/materializer-manifest.json"
+      - name: Upload standalone materializer
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: runtime-config-materializer-linux-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/enver-evidence/materializer/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14
       - uses: ./.github/actions/ci-control
         with:
           control: docker_build
